@@ -14,11 +14,13 @@ export type Run = {
 export type Styled = { text: string; runs: Run[] };
 
 // the palette the TUI's dark theme reads as: headings bold, code in amber on
-// the panel, links accent + underline, list markers accent, quotes muted
+// the panel, list markers accent, quotes muted. [text](url) links are left
+// as plain text on purpose: styled links hid the URL behind underlined
+// label text that nothing could tap — raw markdown keeps the address
+// visible and selectable (user call, 2026-11-10).
 const CODE = { c: C.amber, bg: C.panel };
 const BLOCK = { bg: C.panel };
 const MARK = { c: C.accent };
-const LINK = { c: C.accent, u: true };
 const QUOTE = { c: C.muted, i: true };
 const MUTED = { c: C.muted };
 
@@ -36,15 +38,14 @@ class Out {
   }
 }
 
-// inline: `code`, **bold**, *em*, _em_ (word-bounded — snake_case stays),
-// [text](url). One pass, leftmost match wins; no nesting (bold inside a
-// link etc. is rare in replies and renders as its outer style).
+// inline: `code`, **bold**, *em*, _em_ (word-bounded — snake_case stays).
+// One pass, leftmost match wins; no nesting (bold inside code etc. is rare
+// in replies and renders as its outer style).
 const INLINE = new RegExp(
   '(`[^`\\n]+`)'
   + '|(\\*\\*[^*\\n]+?\\*\\*)'
   + '|(\\*[^*\\s][^*\\n]*?\\*)'
-  + '|((?:^|[\\s(])_[^_\\n]+?_(?=[\\s).,;:!?]|$))'
-  + '|(\\[[^\\]\\n]+\\]\\([^)\\n]+\\))',
+  + '|((?:^|[\\s(])_[^_\\n]+?_(?=[\\s).,;:!?]|$))',
   'g');
 
 function inline(out: Out, text: string, base?: Style) {
@@ -63,9 +64,6 @@ function inline(out: Out, text: string, base?: Style) {
       const lead = tok.startsWith('_') ? '' : tok[0];
       out.push(lead, base);
       out.push(tok.slice(lead.length + 1, -1), { ...base, i: true });
-    } else if (m[5]) {
-      const close = tok.indexOf('](');
-      out.push(tok.slice(1, close), { ...base, ...LINK });
     }
     last = m.index + tok.length;
   }
