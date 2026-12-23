@@ -169,6 +169,7 @@ export default function Workspace() {
   }, []);
   const web = useRef<WebView>(null);
   const lastSel = useRef('');
+  const lastSelAt = useRef(0);      // when it arrived — Copy only trusts fresh
   const wide = useWindowDimensions().width >= 700;
 
   const box = boxes.find((b) => b.id === boxId);
@@ -633,10 +634,8 @@ export default function Workspace() {
     } catch { /* leave as-is */ }
   };
 
-  // Copy priority: (1) the tmux paste buffer — with mouse mode on, a drag
-  // lands there ("N characters copied to the tmux buffer"), which is exactly
-  // what the user just watched happen; (2) xterm's own selection (mouse mode
-  // off); (3) the whole scrollback via capture-pane.
+  // 📄 Copy — see the priority list inside (fresh selection → fresh tmux
+  // buffer → scrollback).
   const copyOut = async () => {
     if (!box) return;
     if (chatActive) {
@@ -650,11 +649,15 @@ export default function Workspace() {
       setTimeout(() => setCopied(false), 1500);
       return;
     }
-    let text = '';
+    // (1) what was just selected — a local xterm selection or a tmux copy
+    // that arrived over OSC 52 (already on the clipboard; this re-asserts
+    // it); (2) a fresh tmux buffer, for a term.html without the OSC 52
+    // bridge (the server only returns one made in the last 2 minutes);
+    // (3) the scrollback. Stale selections/buffers used to win here.
+    let text = Date.now() - lastSelAt.current < 120000 ? lastSel.current : '';
     if (!text) {
       try { text = (await termBuffer(box)).content; } catch { /* fall through */ }
     }
-    if (!text) text = lastSel.current;
     if (!text && project) {
       try { text = (await termCapture(box, project.id)).content; } catch { return; }
     }
@@ -1254,6 +1257,7 @@ export default function Workspace() {
                     else if (m.type === 'failed') setStatus('down');
                     else if (m.type === 'selection' && m.text) {
                       lastSel.current = m.text;
+                      lastSelAt.current = Date.now();
                       void Clipboard.setStringAsync(m.text);
                     }
                   } catch { /* not ours */ }

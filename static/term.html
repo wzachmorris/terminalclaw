@@ -41,7 +41,22 @@ var term = new Terminal({
 });
 var fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
-try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch (e) {}  // OSC-52
+// OSC-52: tmux (set-clipboard external) sends every copy-mode copy — a
+// mouse-mode drag, double-click word, etc. — to the terminal as OSC 52. The
+// addon's stock provider only accepts selection "c" and tmux sends it empty,
+// so every one of those was dropped here; and navigator.clipboard needs a
+// user gesture in the app's WebView anyway. Hand the text to the native side
+// (same message a local xterm selection uses) and try the web clipboard too.
+// Reads are refused: nothing inside the terminal gets to query the clipboard.
+var oscClipboard = {
+  readText: function(){ return ""; },
+  writeText: function(sel, text){
+    if (!text) return;
+    notify({ type: "selection", text: text, via: "osc52" });
+    if (navigator.clipboard) navigator.clipboard.writeText(text).catch(function(){});
+  }
+};
+try { term.loadAddon(new ClipboardAddon.ClipboardAddon(undefined, oscClipboard)); } catch (e) {}
 term.open(document.getElementById("term"));
 
 var ws = null, tries = 0, timer = null;
@@ -82,8 +97,39 @@ function fitNow(){
   try { fit.fit(); } catch (e) {}
   if (ws && ws.readyState === 1) ws.send("1" + JSON.stringify({ columns: term.cols, rows: term.rows }));
 }
-term.onData(send);
+// --- copy-mode guard ------------------------------------------------------
+// Mouse mode is on fleet-wide, so a wheel/drag parks the pane in tmux copy
+// mode. Input sent in that state is lost: tmux discards a bracketed paste
+// outright and reads typed keys as copy-mode commands. So: any mouse report
+// we forward marks the pane "maybe in a mode", and the next real input (and
+// every TC.paste/key/text from the app's buttons) first asks the server to
+// cancel the mode. Input is queued behind that request so order holds; if
+// the request fails or stalls we send anyway — never worse than before.
+var maybeInMode = false, queue = Promise.resolve(), queued = 0;
+var MOUSE_RE = /^\x1b\[(<\d+;\d+;\d+[Mm]|M[\s\S]{3})$/, FOCUS_RE = /^\x1b\[[IO]$/;
+function leaveMode(){
+  var ctl = window.AbortController ? new AbortController() : null;
+  var t = setTimeout(function(){ if (ctl) ctl.abort(); }, 1500);
+  return fetch("/api/term/exitmode", {
+    method: "POST", credentials: "same-origin", signal: ctl ? ctl.signal : undefined,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project: PROJECT })
+  }).catch(function(){}).then(function(){ clearTimeout(t); });
+}
+function guarded(d){
+  maybeInMode = false; queued++;
+  var go = function(){ queued--; send(d); };
+  queue = queue.then(leaveMode).then(go, go);
+}
+term.onData(function(d){
+  if (MOUSE_RE.test(d)) { maybeInMode = true; send(d); return; }
+  if (FOCUS_RE.test(d)) { send(d); return; }
+  if (maybeInMode) guarded(d);
+  else if (queued) { queued++; queue = queue.then(function(){ queued--; send(d); }); }
+  else send(d);
+});
 term.onBinary(function(d){
+  maybeInMode = true;                        // binary input = X10 mouse reports
   if (!ws || ws.readyState !== 1) return;
   var u = new Uint8Array(d.length + 1); u[0] = 48;
   for (var i = 0; i < d.length; i++) u[i + 1] = d.charCodeAt(i) & 255;
@@ -121,9 +167,10 @@ var KEYS = {
   "ctrl-d": "\x04", "ctrl-z": "\x1a"
 };
 window.TC = {
-  key: function(k){ send(KEYS[k] !== undefined ? KEYS[k] : k); },
-  text: function(t){ send(t); },
-  paste: function(t){ send("\x1b[200~" + t + "\x1b[201~"); },     // bracketed
+  // button input always goes through the copy-mode guard (see above)
+  key: function(k){ guarded(KEYS[k] !== undefined ? KEYS[k] : k); },
+  text: function(t){ guarded(t); },
+  paste: function(t){ guarded("\x1b[200~" + t + "\x1b[201~"); },  // bracketed
   fit: fitNow,
   focus: function(){ term.focus(); },
   blurKeyboard: function(){ if (document.activeElement) document.activeElement.blur(); },

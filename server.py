@@ -867,6 +867,22 @@ def term_paste(project, text):
                     "-t", session], check=False, timeout=5)
 
 
+def term_exit_mode(project):
+    """Drop project <id>'s pane out of tmux copy mode, if it is in one.
+
+    The terminal view's own input (typing, 📋 Paste, the key drawer) rides
+    the ttyd websocket, not the endpoints above, so it never passed through
+    _leave_copy_mode: after a wheel/swipe scroll tmux DISCARDS a bracketed
+    paste outright and reads typed keys as copy-mode commands. term.html and
+    the dashboard call this before sending input that follows a mouse event.
+    """
+    reg = load_registry()
+    proj = _find_project(reg, (project or "").strip())
+    if not proj:
+        raise ValueError("unknown project")
+    _leave_copy_mode("hub-" + proj["id"])
+
+
 def term_mouse(project, on):
     """Set tmux mouse mode on/off for project <id>'s session — lets a phone
     swipe-scroll the terminal history. Per-session; returns the new state."""
@@ -1210,11 +1226,32 @@ def claude_transcript(project, since):
             "status": status}
 
 
-def term_buffer():
-    """Most recent tmux paste buffer — what a mouse-mode drag just copied
-    ('N characters copied to the tmux buffer'). Buffers are global to the
-    tmux server, so no project target is needed; empty string if none."""
-    out = subprocess.run(["tmux", "show-buffer"],
+# How long a tmux paste buffer counts as "what the user just copied".
+BUFFER_FRESH_SECS = 120
+
+
+def term_buffer(max_age=BUFFER_FRESH_SECS):
+    """The newest tmux paste buffer, but only if it was made in the last
+    <max_age> seconds — i.e. the mouse-mode drag the user just did.
+
+    Buffers are global to the tmux server and never expire, so returning
+    "the latest one" unconditionally made the apps' Copy button hand back
+    whatever was dragged days ago on some other tab (and it never reached
+    its capture-pane fallback). Empty string when nothing is fresh.
+    """
+    out = subprocess.run(["tmux", "list-buffers", "-F",
+                          "#{buffer_created} #{buffer_name}"],
+                         capture_output=True, text=True, timeout=5)
+    if out.returncode != 0:
+        return ""
+    newest, name = 0, ""
+    for line in out.stdout.splitlines():
+        ts, _, nm = line.partition(" ")
+        if ts.isdigit() and int(ts) > newest:
+            newest, name = int(ts), nm
+    if not name or time.time() - newest > max_age:
+        return ""
+    out = subprocess.run(["tmux", "show-buffer", "-b", name],
                          capture_output=True, text=True, timeout=5)
     return out.stdout if out.returncode == 0 else ""
 
@@ -1367,6 +1404,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "bad request"})
             try:
                 term_paste(data.get("project"), data.get("text"))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
+            return self._send(200, {"ok": True})
+
+        if u.path == "/api/term/exitmode":
+            # Leave tmux copy mode before websocket input (see term_exit_mode).
+            if not self._authed():
+                return self._send(401, {"error": "unauthorized"})
+            data = self._read_json()
+            if not isinstance(data, dict):
+                return self._send(400, {"error": "bad request"})
+            try:
+                term_exit_mode(data.get("project"))
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             except Exception as e:
@@ -1707,7 +1759,8 @@ class Handler(BaseHTTPRequestHandler):
                     or not os.path.isfile(fp)):
                 return self._send(404, {"error": "not found"})
             ctype = {"js": "application/javascript; charset=utf-8",
-                     "css": "text/css; charset=utf-8"}.get(
+                     "css": "text/css; charset=utf-8",
+                     "html": "text/html; charset=utf-8"}.get(
                 name.rsplit(".", 1)[-1], "application/octet-stream")
             # Vendored libs basically never change — let clients cache them so
             # a terminal open costs one small HTML fetch, not 300KB of assets

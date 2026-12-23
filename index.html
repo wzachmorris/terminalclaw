@@ -894,6 +894,28 @@ function termSend(d){
   TERMWS.send(u);
 }
 
+// Copy-mode guard (same as static/term.html): a wheel/drag parks the pane in
+// tmux copy mode, where typed keys become copy-mode commands and a paste is
+// discarded. A forwarded mouse report marks the pane "maybe in a mode"; the
+// next real input first asks the server to cancel it, queued so order holds.
+let TERM_MAYBE_MODE=false, TERM_Q=Promise.resolve(), TERM_QN=0;
+const TERM_MOUSE_RE=/^\x1b\[(<\d+;\d+;\d+[Mm]|M[\s\S]{3})$/, TERM_FOCUS_RE=/^\x1b\[[IO]$/;
+function termLeaveMode(id){
+  const ctl=new AbortController(), t=setTimeout(()=>ctl.abort(),1500);
+  return fetch("/api/term/exitmode",{method:"POST",signal:ctl.signal,
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({project:id})})
+    .catch(()=>{}).then(()=>clearTimeout(t));
+}
+function termInput(d){
+  if(TERM_MOUSE_RE.test(d)){ TERM_MAYBE_MODE=true; termSend(d); return; }
+  if(TERM_FOCUS_RE.test(d)){ termSend(d); return; }
+  if(!TERM_MAYBE_MODE&&!TERM_QN){ termSend(d); return; }
+  const id=TERM_ID, go=()=>{ TERM_QN--; if(TERM_ID===id) termSend(d); };
+  TERM_QN++;
+  if(TERM_MAYBE_MODE){ TERM_MAYBE_MODE=false; TERM_Q=TERM_Q.then(()=>termLeaveMode(id)).then(go,go); }
+  else TERM_Q=TERM_Q.then(go,go);
+}
+
 function termOpen(id){
   termDispose();
   TERM_ID=id; TERM_TRIES=0;
@@ -906,11 +928,18 @@ function termOpen(id){
   });
   TERMFIT=new FitAddon.FitAddon();
   TERM.loadAddon(TERMFIT);
-  try{ TERM.loadAddon(new ClipboardAddon.ClipboardAddon()); }catch(e){} // OSC-52
+  // OSC-52: tmux sends every copy-mode copy (mouse drag etc.) with an EMPTY
+  // selection name; the addon's stock provider only takes "c" and dropped
+  // them all. Accept any, write the browser clipboard; never answer reads.
+  try{ TERM.loadAddon(new ClipboardAddon.ClipboardAddon(undefined,{
+    readText:()=>"",
+    writeText:(sel,text)=>{ if(text&&navigator.clipboard) navigator.clipboard.writeText(text).catch(()=>{}); }
+  })); }catch(e){}
   TERM.open(host);
   termFit();
-  TERM.onData(termSend);
+  TERM.onData(termInput);
   TERM.onBinary(d=>{             // raw (non-utf8) input, e.g. some mouse reports
+    TERM_MAYBE_MODE=true;
     if(!TERMWS||TERMWS.readyState!==1) return;
     const u=new Uint8Array(d.length+1); u[0]=48;
     for(let i=0;i<d.length;i++) u[i+1]=d.charCodeAt(i)&255;
