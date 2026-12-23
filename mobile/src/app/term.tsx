@@ -495,7 +495,14 @@ export default function Workspace() {
     setAttaching(true);
     try {
       const r = await uploadFile(box, name, b64);
-      setDictText((t) => (t && !t.endsWith(' ') ? `${t} ` : t) + `${r.path} `);
+      // chat (or an open dictation box) composes in the app: the path joins
+      // the draft. Terminal view has no draft — put the path straight on
+      // the prompt, where you can see it and keep typing/dictating after it.
+      if (chatActive || dictating) {
+        setDictText((t) => (t && !t.endsWith(' ') ? `${t} ` : t) + `${r.path} `);
+      } else {
+        sendPaste(`${r.path} `);
+      }
     } catch {
       Alert.alert('Upload failed', 'Could not send the file to the box.');
     } finally { setAttaching(false); }
@@ -925,14 +932,34 @@ export default function Workspace() {
       showsHorizontalScrollIndicator={false}
       style={[s.bar, !wide && s.barTop]} contentContainerStyle={s.barInner}
     >
-      {/* terminal mode is just a terminal now — chat owns reading,
-          copying and composing. Slim bar: back to chat, the ⌨ key
-          drawer, scrollback, engine toggles. Everything else folds
-          into ⌨. Tabs with no transcript (Shell, ssh) have no chat
-          to go back to, so the button stays off there. */}
+      {/* The terminal view stands on its own: swipe scrolls, long-press
+          selects (term.html), and the three things a phone can't do
+          inside a terminal sit on the bar itself — 🎤 dictation box,
+          📎 attach, ⌄ hide keyboard. Rarer keys fold into ⌨. Tabs with
+          no transcript (Shell, ssh) have no chat to go back to, so
+          💬 stays off there. */}
       {chatAvail !== false && (
         <Pressable style={[s.kbtn, s.kwide]} onPress={toggleChat}>
           <Text style={s.klabel}>💬 Chat</Text>
+        </Pressable>
+      )}
+      {/* 🎤 iOS dictation streams partial phrases and typing those into
+          xterm duplicates every fragment — the box captures it cleanly */}
+      <Pressable style={s.kbtn}
+        onPress={() => { setDictText(''); setDictating(true); }}>
+        <Text style={s.klabel}>🎤</Text>
+      </Pressable>
+      {/* 📎 upload a screenshot/file to the box; its path lands on the
+          prompt for Claude to open */}
+      <Pressable style={s.kbtn} onPress={attach} disabled={attaching}>
+        <Text style={s.klabel}>{attaching ? '⏳' : '📎'}</Text>
+      </Pressable>
+      {/* ⌄ put the on-screen keyboard away (only while it's up; a
+          hardware keyboard never raises it) */}
+      {kbUp && !wide && (
+        <Pressable style={s.kbtn}
+          onPress={() => { js('TC.blurKeyboard()'); Keyboard.dismiss(); }}>
+          <Text style={[s.klabel, { fontWeight: '700' }]}>⌄</Text>
         </Pressable>
       )}
       <Pressable style={[s.kbtn, keysOpen && { borderColor: C.accent }]}
@@ -945,9 +972,9 @@ export default function Workspace() {
         onPress={() => { setStatus('connecting'); setWebNonce((n) => n + 1); }}>
         <Text style={s.klabel}>↻</Text>
       </Pressable>
-      {/* 📜 tmux mouse mode only matters where real wheel events exist
-          (trackpad/mouse). On phones a swipe becomes a tmux drag, not a
-          scroll — the toggle is invisible there, so don't show it. */}
+      {/* 📜 tmux mouse mode. Phones need it ON — swipe-scroll and
+          long-press select are built on it — so only wide screens get
+          the toggle (off = plain drag selects in xterm itself). */}
       {wide && (
         <Pressable
           style={[s.kbtn, mouseOn && { borderColor: C.accent }]}
@@ -958,10 +985,6 @@ export default function Workspace() {
       {keysOpen && (
         <>
           <View style={s.sep} />
-          <Pressable style={s.kbtn}
-            onPress={() => { setDictText(''); setDictating(true); }}>
-            <Text style={s.klabel}>🎤</Text>
-          </Pressable>
           <Pressable style={s.kbtn} onPress={paste}>
             <Text style={s.klabel}>📋</Text>
           </Pressable>
@@ -974,14 +997,6 @@ export default function Workspace() {
               <Text style={s.klabel}>{k.label}</Text>
             </Pressable>
           ))}
-          {/* dismisses the phone's on-screen keyboard — pointless with
-              a hardware keyboard, so wide screens don't get it */}
-          {!wide && (
-            <Pressable style={[s.kbtn, s.kwide]}
-              onPress={() => js('TC.blurKeyboard()')}>
-              <Text style={s.klabel}>⌨ Hide</Text>
-            </Pressable>
-          )}
         </>
       )}
     </ScrollView>
