@@ -39,6 +39,25 @@ menu() {
   done
 }
 
+# Touch scrolling. term.html turns a finger swipe into wheel events, but the
+# stock wheel bindings move 5 lines per event — fine for a mouse notch, far
+# too coarse to follow a finger. So the page sends its wheel events with the
+# Alt modifier and these bindings scroll ONE line for those, leaving a real
+# mouse wheel/trackpad at the stock speed. Same shape as tmux's own wheel
+# bindings: enter copy mode (-e: leaves again at the bottom) unless the
+# program in the pane wants the mouse itself.
+touch_scroll_bindings() {
+  tmux bind-key -T root M-WheelUpPane if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' \
+       'send-keys -M' 'copy-mode -e ; send-keys -X scroll-up' 2>/dev/null || true
+  tmux bind-key -T root M-WheelDownPane if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' \
+       'send-keys -M' '' 2>/dev/null || true
+  local t
+  for t in copy-mode copy-mode-vi; do
+    tmux bind-key -T "$t" M-WheelUpPane   send-keys -X scroll-up   2>/dev/null || true
+    tmux bind-key -T "$t" M-WheelDownPane send-keys -X scroll-down 2>/dev/null || true
+  done
+}
+
 PROJ="${1:-}"
 
 # The built-in 🖥 Shell tabs (server.py SHELL_ID: _shell, _shell2, …): just a
@@ -48,6 +67,7 @@ PROJ="${1:-}"
 if [[ "$PROJ" =~ ^_shell([2-9]|[1-9][0-9]+)?$ ]]; then
   tmux set -wg window-size latest 2>/dev/null || true
   tmux set -g mouse on 2>/dev/null || true
+  touch_scroll_bindings
   clear
   echo "🖥 Shell${BASH_REMATCH[1]:+ ${BASH_REMATCH[1]}} — plain terminal, no project"
   echo "   tmux:   hub-${PROJ}   (Ctrl-b d to detach, 'exit' closes it)"
@@ -81,6 +101,7 @@ tmux set -wg window-size latest 2>/dev/null || true
 # touch scrolling), drag copies to the tmux buffer (which the apps' Copy
 # button reads). The dashboards' 📜 toggle still flips it per-session.
 tmux set -g mouse on 2>/dev/null || true
+touch_scroll_bindings
 
 clear
 echo "🐾 ${NAME} — project agent"

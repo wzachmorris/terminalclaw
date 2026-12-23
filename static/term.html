@@ -157,6 +157,79 @@ term.attachCustomKeyEventHandler(function(ev){
   }
   return true;
 });
+// --- touch: swipe = scroll tmux history -------------------------------------
+// xterm.js ignores touches whenever mouse reporting is on (always, here), so
+// a swipe on a phone did nothing. tmux only understands mouse codes, so turn
+// vertical finger travel into wheel events: one per line of travel, sent with
+// the Alt modifier, which term.sh binds to a ONE-line scroll (the plain wheel
+// binding jumps 5 — unusable under a finger). Finger down = older history,
+// like any list. Lifting with speed keeps going and decays (fling); a new
+// touch stops it. A touch that never moves 10px is left alone, so tap still
+// focuses the keyboard. Mouse mode off (📜) -> xterm's own handling.
+(function(){
+  var el = document.getElementById("term");
+  var on = false, scrolling = false, x0 = 0, y0 = 0, lastY = 0, lastT = 0,
+      acc = 0, vel = 0, raf = 0;
+  function mouseOn(){
+    try { return term.modes.mouseTrackingMode !== "none"; } catch (e) { return false; }
+  }
+  function lineH(){ return Math.max(8, el.clientHeight / Math.max(1, term.rows)); }
+  function wheel(n){                    // n > 0: toward older history
+    var k = Math.min(Math.abs(n), 80), s = "",
+        ev = "\x1b[<" + (n > 0 ? 72 : 73) + ";" + Math.max(1, term.cols >> 1) +
+             ";" + Math.max(1, term.rows >> 1) + "M";   // mid-pane, never the status row
+    while (k--) s += ev;
+    maybeInMode = true;
+    send(s);
+  }
+  function emit(){
+    var h = lineH(), n = acc > 0 ? Math.floor(acc / h) : Math.ceil(acc / h);
+    if (n) { acc -= n * h; wheel(n); }
+  }
+  function stopFling(){ if (raf) { cancelAnimationFrame(raf); raf = 0; } }
+  function fling(prev){
+    raf = requestAnimationFrame(function(now){
+      var dt = Math.min(50, now - prev);
+      acc += vel * dt;
+      vel *= Math.exp(-dt / 325);
+      emit();
+      if (Math.abs(vel) < 0.03) { raf = 0; return; }
+      fling(now);
+    });
+  }
+  el.addEventListener("touchstart", function(e){
+    stopFling();
+    on = e.touches.length === 1 && mouseOn();
+    if (!on) return;
+    scrolling = false; acc = 0; vel = 0;
+    x0 = e.touches[0].clientX; y0 = lastY = e.touches[0].clientY; lastT = e.timeStamp;
+  }, { capture: true, passive: true });
+  el.addEventListener("touchmove", function(e){
+    if (!on) return;
+    if (e.touches.length !== 1) { on = false; return; }
+    var t = e.touches[0];
+    if (!scrolling) {
+      var ty = t.clientY - y0, tx = t.clientX - x0;
+      if (Math.abs(ty) < 10 || Math.abs(ty) < Math.abs(tx)) return;
+      scrolling = true; lastY = y0 + (ty > 0 ? 10 : -10);   // don't jump by the slop
+    }
+    e.preventDefault();
+    var dy = t.clientY - lastY, dt = Math.max(1, e.timeStamp - lastT);
+    vel = 0.6 * vel + 0.4 * (dy / dt);                       // px per ms, smoothed
+    lastY = t.clientY; lastT = e.timeStamp;
+    acc += dy; emit();
+  }, { capture: true, passive: false });
+  function end(e){
+    if (!on) return;
+    on = false;
+    if (!scrolling) return;
+    if (e.cancelable) e.preventDefault();                    // no synthetic click
+    if (e.timeStamp - lastT < 80 && Math.abs(vel) > 0.25) fling(performance.now());
+  }
+  el.addEventListener("touchend", end, { capture: true, passive: false });
+  el.addEventListener("touchcancel", end, { capture: true, passive: false });
+})();
+
 window.addEventListener("resize", fitNow);
 new ResizeObserver(fitNow).observe(document.getElementById("term"));
 
