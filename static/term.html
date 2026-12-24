@@ -42,8 +42,15 @@
 <script src="/static/addon-clipboard.js"></script>
 <script>
 var PROJECT = new URLSearchParams(location.search).get("arg") || "";
+// Text size: Aa on the app's bar cycles these; remembered per box (this
+// page's localStorage), applied before the first fit so tmux is sized once.
+var FONT_SIZES = [11, 13, 15, 17, 20], fontI = 1;
+try {
+  var fi = parseInt(localStorage.getItem("tc.termFont"), 10);
+  if (fi >= 0 && fi < FONT_SIZES.length) fontI = fi;
+} catch (e) {}
 var term = new Terminal({
-  cursorBlink: true, scrollback: 5000, fontSize: 13,
+  cursorBlink: true, scrollback: 5000, fontSize: FONT_SIZES[fontI],
   fontFamily: "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
   theme: { background: "#000000" }
 });
@@ -77,6 +84,57 @@ try { term.loadAddon(new ClipboardAddon.ClipboardAddon(undefined, oscClipboard))
 term.open(document.getElementById("term"));
 
 var ws = null, tries = 0, timer = null;
+
+// --- links ------------------------------------------------------------------
+// A tap (phone) or click (Mac) on a URL opens it: the app gets a "link"
+// message and hands it to the system browser; a plain browser tab opens it
+// itself. URLs are read off the drawn screen, so one that a program wrapped
+// across lines is stitched back together only when the line runs to the
+// right edge and the next line starts with more URL-looking text.
+var URL_RE = /https?:\/\/[^\s<>"'`│┃]+/g, URL_TOK = /^[^\s<>"'`│┃]+/;
+function lineText(y){
+  var l = term.buffer.active.getLine(y);
+  return l ? l.translateToString(true) : "";
+}
+function linksOnLine(y){            // y: 0-based buffer line -> [{s,e,url}], cols 1-based
+  var txt = lineText(y), out = [], m;
+  URL_RE.lastIndex = 0;
+  while ((m = URL_RE.exec(txt))) {
+    var u = m[0], s = m.index, e = s + u.length;
+    if (e === txt.length && txt.length >= term.cols - 3) {
+      for (var k = 1; k <= 8; k++) {
+        var nx = lineText(y + k), t = nx.replace(/^\s+/, ""),
+            tok = (t.match(URL_TOK) || [""])[0];
+        if (!tok || /^https?:/.test(tok)) break;
+        u += tok;
+        if (tok.length !== t.length || nx.length < term.cols - 3) break;
+      }
+    }
+    u = u.replace(/[.,;:!?'"]+$/, "");
+    if (u.indexOf("(") < 0) u = u.replace(/\)+$/, "");
+    out.push({ s: s + 1, e: e, url: u });
+  }
+  return out;
+}
+var lastLink = "", lastLinkAt = 0;
+function openLink(url){
+  var now = Date.now();
+  if (url === lastLink && now - lastLinkAt < 800) return;    // tap + synthetic click
+  lastLink = url; lastLinkAt = now;
+  if (window.ReactNativeWebView) notify({ type: "link", url: url });
+  else window.open(url, "_blank", "noopener");
+}
+try {
+  term.registerLinkProvider({
+    provideLinks: function(y, cb){
+      var ls = linksOnLine(y - 1);
+      cb(ls.length ? ls.map(function(l){
+        return { range: { start: { x: l.s, y: y }, end: { x: l.e, y: y } },
+                 text: l.url, activate: function(ev, t){ openLink(t); } };
+      }) : undefined);
+    }
+  });
+} catch (e) {}
 
 function notify(o){
   if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(o));
@@ -304,11 +362,54 @@ term.attachCustomKeyEventHandler(function(ev){
       }
       return;
     }
-    if (!scrolling) return;
+    if (!scrolling) {                                        // a tap: on a URL -> open it
+      if (e.type === "touchend" && cell0) {
+        var ls = linksOnLine(term.buffer.active.viewportY + cell0.r - 1);
+        for (var i = 0; i < ls.length; i++) {
+          if (cell0.c >= ls[i].s && cell0.c <= ls[i].e) {
+            if (e.cancelable) e.preventDefault();            // no focus/keyboard, no click
+            openLink(ls[i].url);
+            break;
+          }
+        }
+      }
+      return;
+    }
     if (e.cancelable) e.preventDefault();                    // no synthetic click
     if (e.timeStamp - lastT < 80 && Math.abs(vel) > 0.25) fling(performance.now());
   }
 })();
+
+// --- drop a file (Mac) -------------------------------------------------------
+// Dragging a file onto the terminal uploads it to the box (same endpoint as
+// the app's 📎) and pastes its path on the prompt for Claude to open.
+function uploadDropped(f){
+  return new Promise(function(res, rej){
+    var r = new FileReader();
+    r.onerror = rej;
+    r.onload = function(){
+      fetch("/api/upload", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: f.name || "dropped",
+                               data: String(r.result).replace(/^data:[^,]*,/, "") })
+      }).then(function(x){ return x.ok ? x.json() : Promise.reject(x.status); })
+        .then(function(j){ window.TC.paste(j.path + " "); res(); }, rej);
+    };
+    r.readAsDataURL(f);
+  });
+}
+document.addEventListener("dragover", function(e){ e.preventDefault(); });
+document.addEventListener("drop", function(e){
+  e.preventDefault();
+  var fs = e.dataTransfer ? Array.prototype.slice.call(e.dataTransfer.files || []) : [];
+  if (!fs.length) return;
+  toast("Uploading " + (fs.length > 1 ? fs.length + " files…" : "file…"), 8000);
+  fs.reduce(function(p, f){ return p.then(function(){ return uploadDropped(f); }); },
+            Promise.resolve())
+    .then(function(){ toast("Uploaded ✓ path on the prompt"); },
+          function(){ toast("Upload failed", 2500); });
+});
 
 window.addEventListener("resize", fitNow);
 new ResizeObserver(fitNow).observe(document.getElementById("term"));
@@ -325,6 +426,17 @@ window.TC = {
   text: function(t){ guarded(t); },
   paste: function(t){ guarded("\x1b[200~" + t + "\x1b[201~"); },  // bracketed
   fit: fitNow,
+  // Aa: step to the next text size (wraps); tmux re-flows to the new grid
+  cycleFont: function(){
+    fontI = (fontI + 1) % FONT_SIZES.length;
+    try { localStorage.setItem("tc.termFont", String(fontI)); } catch (e) {}
+    term.options.fontSize = FONT_SIZES[fontI];
+    fitNow();
+    // xterm re-measures its cell on the next render; the first fit can land
+    // a column wide (clipping the right edge), so fit again once it has
+    setTimeout(fitNow, 80); setTimeout(fitNow, 300);
+    toast("Text size " + FONT_SIZES[fontI]);
+  },
   focus: function(){ term.focus(); },
   blurKeyboard: function(){ if (document.activeElement) document.activeElement.blur(); },
   scroll: function(n){ term.scrollLines(n); },

@@ -5,7 +5,7 @@
 // v1's list → list → terminal drill-down.
 import { ElementType, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, FlatList, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable,
+  Alert, FlatList, Keyboard, KeyboardAvoidingView, Linking, Modal, Platform, Pressable,
   ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router';
@@ -346,7 +346,11 @@ export default function Workspace() {
   const pullNow = useRef<() => void>(() => {});
   const chatActive = chatOn && chatAvail !== false;
   useEffect(() => {
-    if (!chatOn || !box || !projectId) return;
+    // Polled in the terminal view too (slower): the transcript is where 🔊
+    // read-aloud and "copy reply" get Claude's words, and its status says
+    // when the tab has dropped back to a shell. Connection status stays the
+    // WebView's business there.
+    if (!box || !projectId) return;
     const b = box, pid = projectId;
     const key = `${b.id}:${pid}`;
     // seed from cache: revisiting a tab shows its conversation immediately
@@ -400,17 +404,17 @@ export default function Workspace() {
             status: chatStat.current,
           };
         }
-        setStatus('up');
+        if (chatOn) setStatus('up');
       } catch (e) {
         if (!live) return;
         // 404 = older server without the endpoint — use the terminal there
         if (e instanceof ApiError && e.status === 404) setChatAvail(false);
-        else setStatus('down');
+        else if (chatOn) setStatus('down');
       }
     };
     void pull();
     pullNow.current = () => void pull();
-    const t = setInterval(() => void pull(), 2000);
+    const t = setInterval(() => void pull(), chatOn ? 2000 : 4000);
     // leaving the tab shuts the narrator up mid-sentence
     return () => { live = false; clearInterval(t); Speech.stop(); setSpeaking(false); };
   }, [chatOn, box?.id, box?.token, projectId]);
@@ -458,6 +462,17 @@ export default function Workspace() {
     if (speaking) { Speech.stop(); setSpeaking(false); return; }
     const t = [...chatMsgs].reverse().find((m) => m.role === 'assistant')?.text;
     if (t) speakText(t);
+  };
+  // terminal view: 📄 Reply copies Claude's latest answer as it was written
+  // (flowing text from the transcript) — a screen copy has a line break and
+  // an indent at every wrapped line
+  const [replyCopied, setReplyCopied] = useState(false);
+  const copyReply = async () => {
+    const t = [...chatMsgs].reverse().find((m) => m.role === 'assistant')?.text ?? '';
+    if (!t) return;
+    await Clipboard.setStringAsync(t.replace(/\s+$/, ''));
+    setReplyCopied(true);
+    setTimeout(() => setReplyCopied(false), 1500);
   };
   const toggleAutoSpeak = () => {
     const next = !autoSpeakRef.current;
@@ -962,6 +977,25 @@ export default function Workspace() {
           <Text style={[s.klabel, { fontWeight: '700' }]}>⌄</Text>
         </Pressable>
       )}
+      {/* from the transcript, so only on tabs that have one: 🔊 reads
+          Claude's latest reply aloud (tap again stops; long-press arms
+          auto-read of each new reply), 📄 Reply copies it as clean text */}
+      {chatAvail === true && (
+        <Pressable
+          style={[s.kbtn, autoSpeak && { borderColor: C.accent }]}
+          onPress={speakLatest} onLongPress={toggleAutoSpeak}>
+          <Text style={s.klabel}>{speaking ? '⏹' : '🔊'}</Text>
+        </Pressable>
+      )}
+      {chatAvail === true && (
+        <Pressable style={[s.kbtn, s.kwide]} onPress={() => void copyReply()}>
+          <Text style={s.klabel}>{replyCopied ? '✓ Copied' : '📄 Reply'}</Text>
+        </Pressable>
+      )}
+      {/* Aa: next terminal text size (term.html keeps it per box) */}
+      <Pressable style={s.kbtn} onPress={() => js('TC.cycleFont()')}>
+        <Text style={s.klabel}>Aa</Text>
+      </Pressable>
       <Pressable style={[s.kbtn, keysOpen && { borderColor: C.accent }]}
         onPress={() => setKeysOpen(!keysOpen)}>
         <Text style={[s.klabel, keysOpen && { color: C.accent }]}>⌨</Text>
@@ -1008,7 +1042,10 @@ export default function Workspace() {
   // questions). "Type something" options work too: pick it, then use the
   // composer. Older servers only send the flag → the old banner.
   const livePrompt = chatActive ? chatStatus.prompt : null;
-  const promptBanner = chatActive && chatStatus.atShell ? (
+  // The shell banner shows in the terminal view too (tabs with a transcript
+  // only): the prompt is visible there, but ▶ Resume is one tap.
+  const promptBanner = chatStatus.atShell
+    && (chatActive || (chatAvail === true && !chatOn)) ? (
     <View style={s.shellBanner}>
       <Text style={s.shellBannerText}>
         ⏹ Claude isn't running in this tab — it's at the shell prompt
@@ -1017,9 +1054,11 @@ export default function Workspace() {
         <Pressable style={[s.promptKey, s.shellGo]} onPress={() => void startClaude()}>
           <Text style={s.shellGoText}>▶ Resume Claude</Text>
         </Pressable>
-        <Pressable style={s.promptKey} onPress={toggleChat}>
-          <Text style={s.promptKeyText}>🖥 Terminal</Text>
-        </Pressable>
+        {chatActive && (
+          <Pressable style={s.promptKey} onPress={toggleChat}>
+            <Text style={s.promptKeyText}>🖥 Terminal</Text>
+          </Pressable>
+        )}
       </View>
     </View>
   ) : livePrompt ? (
@@ -1274,6 +1313,9 @@ export default function Workspace() {
                       lastSel.current = m.text;
                       lastSelAt.current = Date.now();
                       void Clipboard.setStringAsync(m.text);
+                    } else if (m.type === 'link' && /^https?:\/\//i.test(m.url ?? '')) {
+                      // a tapped/clicked URL in the terminal -> system browser
+                      void Linking.openURL(m.url).catch(() => {});
                     }
                   } catch { /* not ours */ }
                 }}
