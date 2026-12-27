@@ -44,7 +44,7 @@
 var PROJECT = new URLSearchParams(location.search).get("arg") || "";
 // Text size: Aa on the app's bar cycles these; remembered per box (this
 // page's localStorage), applied before the first fit so tmux is sized once.
-var FONT_SIZES = [11, 13, 15, 17, 20], fontI = 1;
+var FONT_SIZES = [11, 13, 15, 17, 20, 24], fontI = 1;
 try {
   var fi = parseInt(localStorage.getItem("tc.termFont"), 10);
   if (fi >= 0 && fi < FONT_SIZES.length) fontI = fi;
