@@ -147,28 +147,19 @@ export async function termKey(box: Box, project: string, key: string) {
   });
 }
 
-// 💬 chat view: the project's Claude conversation from the transcript file
-// Claude Code already writes — real message objects, no tmux screen-scraping.
+// The project's Claude conversation from the transcript file Claude Code
+// already writes — real message objects, no tmux screen-scraping. The app no
+// longer draws it (the chat view is gone); it feeds 🔊 read-aloud and 📄 Reply.
 // `since` = "<session>:<offset>" from the previous call for incremental reads.
 export type ChatMsg = { role: string; text: string; ts: string };
-// status: last-known permission mode + context size; an incremental pull with
-// no news sends {} and the client keeps its previous values
+// status: an incremental pull with no news sends {} and the client keeps its
+// previous values. The server also sends permissionMode/contextTokens/prompt
+// (older chat-view apps use them); this app only reads atShell.
 export type ChatStatus = {
-  permissionMode?: string; contextTokens?: number;
-  // the live pane is showing TUI-only interactivity (permission menu, login
-  // code) that never reaches the transcript — chat mode banners it
-  awaitingInput?: boolean;
-  // the on-screen question itself, parsed off the pane so chat mode can show
-  // and answer it (absent on older servers — fall back to the banner)
-  prompt?: PanePrompt | null;
   // claude exited; the tab is at a shell prompt, so anything sent now would
   // be typed into bash
   atShell?: boolean;
 };
-// how to pick an option: `key` = press that digit (numbered menus select on
-// the keypress); `move` = rows from the cursor, then Enter (unnumbered menus)
-export type PromptOption = { label: string; key?: string; move?: number; cur: boolean };
-export type PanePrompt = { text: string; options: PromptOption[] };
 export async function claudeTranscript(box: Box, project: string, since: string):
     Promise<{ session: string | null; offset: number; reset: boolean; messages: ChatMsg[];
       status?: ChatStatus }> {

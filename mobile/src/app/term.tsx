@@ -3,13 +3,19 @@
 // sidebar on wide screens, a chip strip on phones), terminal filling the
 // rest. Layout mirrors the web dashboard's always-visible sidebar instead of
 // v1's list → list → terminal drill-down.
-import { ElementType, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+//
+// The terminal is the only view (the 💬 chat view was removed 2026-12): the
+// live tmux pane in a WebView (static/term.html does swipe-scroll, long-press
+// select, links, text size), with the things a phone can't do inside a
+// terminal on the bar above it. The Claude transcript is still polled — not
+// drawn — for 🔊 read-aloud, 📄 Reply and the "Claude isn't running" banner.
+import { ElementType, useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Alert, FlatList, Keyboard, KeyboardAvoidingView, Linking, Modal, Platform, Pressable,
+  Alert, Keyboard, KeyboardAvoidingView, Linking, Modal, Platform, Pressable,
   ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router';
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
@@ -20,17 +26,12 @@ import * as Speech from 'expo-speech';
 import { setAudioModeAsync } from 'expo-audio';
 import {
   ApiError, browseDir, BrowseEntry, ChatMsg as ChatMsgT, ChatStatus as ChatStatusT,
-  PromptOption,
   claudeTranscript, createProject, deleteProject,
   getProjects, moveProject, Project, setProjectHidden, termBuffer, termCapture,
   termKey, termMouse, termPaste, termUrl, uploadFile,
 } from '@/lib/api';
 import { Box, loadBoxes, tokenAlive } from '@/lib/boxes';
-import { splitHtml } from '@/lib/mdhtml';
-import { styleMarkdown, Styled, toSpans } from '@/lib/mdstyle';
-import { splitMdTables } from '@/lib/mdtable';
 import { C } from '@/lib/theme';
-import { SelText, selTextAvailable } from '../../modules/tc-seltext';
 import { DropEvent, TCDropZone } from '../../modules/tc-dropzone';
 
 const KEYS: Array<{ label: string; key: string; wide?: boolean }> = [
@@ -41,109 +42,8 @@ const KEYS: Array<{ label: string; key: string; wide?: boolean }> = [
   { label: '^C', key: 'ctrl-c' }, { label: '⏎', key: 'enter' },
 ];
 
-// TUI-footer wording for the transcript's permissionMode values
-const modeLabel = (m?: string) => m === 'auto' ? '▶▶ auto mode'
-  : m === 'acceptEdits' ? '⏵⏵ accept edits'
-  : m === 'default' ? '⏵ default mode'
-  : m === 'plan' ? '⏸ plan mode'
-  : m === 'bypassPermissions' ? '⚡ bypass permissions'
-  : m ?? '';
-const fmtTokens = (t: number) =>
-  t >= 1000 ? `${(t / 1000).toFixed(1)}k` : String(t);
-
-// html chat segments render here: an embedded WebView sized to its content
-// (capped — ⤢ opens the fullscreen modal for the rest). Bare fragments get
-// wrapped in the app palette so they don't flash a white card; a full
-// document keeps its own styling.
-const HTML_WRAP =
-  '<!doctype html><html><head><meta name="viewport" '
-  + 'content="width=device-width,initial-scale=1"><style>'
-  + `body{margin:0;background:${C.bg};color:${C.text};`
-  + 'font-family:system-ui,-apple-system,sans-serif}'
-  + '</style></head><body>';
-const HTML_MEASURE =
-  '(function(){var p=function(){window.ReactNativeWebView.postMessage('
-  + 'String(document.documentElement.scrollHeight))};'
-  + 'window.addEventListener("load",p);setTimeout(p,60);setTimeout(p,400);'
-  + '})();true;';
-// fullscreen preview only: WKWebView obeys a page's viewport scale limits,
-// and agent-written pages often pin maximum-scale=1 — rewrite the meta so
-// pinch-zoom always works (dense report tables need it on a phone)
-const HTML_ZOOM =
-  '(function(){var m=document.querySelector("meta[name=viewport]");'
-  + 'if(!m){m=document.createElement("meta");m.name="viewport";'
-  + '(document.head||document.documentElement).appendChild(m);}'
-  + 'm.content="width=device-width,initial-scale=1,minimum-scale=0.5,'
-  + 'maximum-scale=8,user-scalable=yes";})();true;';
-const INLINE_HTML_MAX = 420;
-
-// a chat bubble painted with style runs: the native UITextView (attributed
-// text, real selection) when the binary has it, nested <Text> spans
-// otherwise. Messages are immutable, so styling is cached by text.
-const styleCache = new Map<string, Styled>();
-function styled(text: string): Styled {
-  let st = styleCache.get(text);
-  if (!st) {
-    st = styleMarkdown(text);
-    if (styleCache.size > 600) styleCache.clear();
-    styleCache.set(text, st);
-  }
-  return st;
-}
-function Bubble({ st, fontSize, color }: { st: Styled; fontSize: number; color: string }) {
-  if (selTextAvailable) {
-    return <SelText text={st.text} fontSize={fontSize} color={color} runs={st.runs} />;
-  }
-  return (
-    <Text selectable style={[s.histText, { fontSize, color }]}>
-      {toSpans(st).map((sp, i) => sp.run ? (
-        <Text key={i} style={{
-          fontWeight: sp.run.b ? '700' : undefined,
-          fontStyle: sp.run.i ? 'italic' : undefined,
-          textDecorationLine: sp.run.u ? 'underline' : undefined,
-          color: sp.run.c, backgroundColor: sp.run.bg,
-        }}>{sp.text}</Text>
-      ) : sp.text)}
-    </Text>
-  );
-}
-
-const htmlDoc = (html: string) => /^\s*(<!doctype|<html)/i.test(html)
-  ? html : HTML_WRAP + html + '</body></html>';
-
-function InlineHtml({ html, onExpand }: { html: string; onExpand: () => void }) {
-  const [h, setH] = useState(160);
-  const doc = htmlDoc(html);
-  return (
-    <View style={s.inlineHtml}>
-      <WebView
-        source={{ html: doc }}
-        style={{ height: Math.min(h, INLINE_HTML_MAX), backgroundColor: C.bg }}
-        scrollEnabled={false}
-        injectedJavaScript={HTML_MEASURE}
-        onMessage={(e) => {
-          const n = Number(e.nativeEvent.data);
-          if (n > 0) setH(n);
-        }}
-        setSupportMultipleWindows={false}
-        allowsLinkPreview={false}
-        originWhitelist={['*']}
-      />
-      <Pressable style={s.htmlExpand} onPress={onExpand}>
-        <Text style={s.htmlChipText}>
-          {h > INLINE_HTML_MAX ? '⤢ Full screen — clipped here' : '⤢ Full screen'}
-        </Text>
-      </Pressable>
-    </View>
-  );
-}
-
 export default function Workspace() {
   const params = useLocalSearchParams<{ box?: string; project?: string }>();
-  // SafeAreaView doesn't reliably apply insets inside a <Modal> on iOS (the
-  // provider sits outside the modal's native tree) — grab the numbers and
-  // pad modals by hand
-  const insets = useSafeAreaInsets();
   const [boxes, setBoxes] = useState<Box[]>([]);
   const [boxId, setBoxId] = useState<string | undefined>(params.box);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -154,10 +54,6 @@ export default function Workspace() {
   const [copied, setCopied] = useState(false);
   const [dictating, setDictating] = useState(false);
   const [dictText, setDictText] = useState('');
-  const [htmlPreview, setHtmlPreview] = useState<string | null>(null);
-  // composer height is pinned to measured content — iOS multiline inputs
-  // otherwise balloon to maxHeight on focus even when empty
-  const [composerH, setComposerH] = useState(0);
   const [kbUp, setKbUp] = useState(false);
   useEffect(() => {
     const ios = Platform.OS === 'ios';
@@ -198,22 +94,6 @@ export default function Workspace() {
   };
   const Z = ZOOMS[zoomI];
 
-  // chat text size — Aa in the chat bar cycles 4 steps, persisted per device
-  const CHAT_SIZES = [12, 14, 17, 20, 24];
-  const [chatSizeI, setChatSizeI] = useState(0);
-  useEffect(() => {
-    void SecureStore.getItemAsync('tc.chatSize').then((r) => {
-      const i = r ? parseInt(r, 10) : NaN;
-      if (!Number.isNaN(i) && i >= 0 && i < CHAT_SIZES.length) setChatSizeI(i);
-    });
-  }, []);
-  const chatFs = CHAT_SIZES[chatSizeI];
-  const cycleChatSize = () => {
-    const i = (chatSizeI + 1) % CHAT_SIZES.length;
-    setChatSizeI(i);
-    void SecureStore.setItemAsync('tc.chatSize', String(i));
-  };
-
   // dynamic tab spacing: rows stretch to fill the sidebar, redistributing
   // when tabs are hidden/added — clamped so few tabs don't balloon and many
   // tabs still scroll
@@ -243,7 +123,7 @@ export default function Workspace() {
   }, [boxId]));
 
   // box-switch speedups: keep every box's last-known project list and every
-  // tab's chat state in memory. Switching renders the cached view instantly
+  // tab's transcript state in memory. Switching renders the cached view instantly
   // and refreshes in the background instead of tearing down to "Loading…".
   const projCache = useRef<Record<string, Project[]>>({});
   const chatCache = useRef<Record<string,
@@ -317,39 +197,23 @@ export default function Workspace() {
     return () => clearInterval(t);
   }, [boxesKey, boxId]);
 
-  // 💬 chat view — the session's Claude conversation read from the transcript
-  // file Claude Code already writes on the server: real message objects, not
-  // screen-scraping. Incremental polling (only new bytes), a virtualized list
-  // (no iOS long-text ceiling), native scrolling/selection, long-press any
-  // message to copy it whole. Input still rides the server's send-keys/paste
-  // endpoints. Phones default to chat; wide screens to the live terminal.
-  // Tabs with no transcript (ssh boxes, plain shells) fall back to terminal.
-  const [chatPref, setChatPref] = useState<string | null>(null);
-  useEffect(() => {
-    void SecureStore.getItemAsync('tc.reader').then(setChatPref);
-  }, []);
-  const chatOn = chatPref === '1' || (chatPref !== '0' && !wide);
-  const toggleChat = () => {
-    const next = chatOn ? '0' : '1';
-    setChatPref(next);
-    void SecureStore.setItemAsync('tc.reader', next);
-    setStatus('connecting');
-  };
+  // The tab's Claude conversation, read from the transcript file Claude Code
+  // already writes on the server (incremental: only new bytes). Nothing draws
+  // it — it feeds 🔊 read-aloud and 📄 Reply with Claude's own words, and its
+  // status says when the tab has dropped back to a shell. Tabs with no
+  // transcript (ssh boxes, plain shells) simply don't get those buttons.
   const [chatMsgs, setChatMsgs] = useState<ChatMsgT[]>([]);
   const [chatAvail, setChatAvail] = useState<boolean | null>(null);
-  // session status (permission mode + context size) for the strip above the
-  // composer; ref mirrors state so cache writes always see the latest
+  // session status (atShell); ref mirrors state so cache writes always see
+  // the latest
   const [chatStatus, setChatStatus] = useState<ChatStatusT>({});
   const chatStat = useRef<ChatStatusT>({});
   const chatSince = useRef('');
-  // out-of-band refresh — answering a prompt shouldn't wait out the 2s poll
+  // out-of-band refresh — ▶ Resume shouldn't wait out the poll
   const pullNow = useRef<() => void>(() => {});
-  const chatActive = chatOn && chatAvail !== false;
   useEffect(() => {
-    // Polled in the terminal view too (slower): the transcript is where 🔊
-    // read-aloud and "copy reply" get Claude's words, and its status says
-    // when the tab has dropped back to a shell. Connection status stays the
-    // WebView's business there.
+    // connection status (the dot) is the terminal WebView's business, not
+    // this poll's
     if (!box || !projectId) return;
     const b = box, pid = projectId;
     const key = `${b.id}:${pid}`;
@@ -404,22 +268,18 @@ export default function Workspace() {
             status: chatStat.current,
           };
         }
-        if (chatOn) setStatus('up');
       } catch (e) {
         if (!live) return;
-        // 404 = older server without the endpoint — use the terminal there
+        // 404 = older server without the endpoint — no transcript features
         if (e instanceof ApiError && e.status === 404) setChatAvail(false);
-        else if (chatOn) setStatus('down');
       }
     };
     void pull();
     pullNow.current = () => void pull();
-    const t = setInterval(() => void pull(), chatOn ? 2000 : 4000);
+    const t = setInterval(() => void pull(), 4000);
     // leaving the tab shuts the narrator up mid-sentence
     return () => { live = false; clearInterval(t); Speech.stop(); setSpeaking(false); };
-  }, [chatOn, box?.id, box?.token, projectId]);
-  // inverted list wants newest-first
-  const chatData = useMemo(() => [...chatMsgs].reverse(), [chatMsgs]);
+  }, [box?.id, box?.token, projectId]);
 
   // 🔊 read replies aloud on THIS device (AVSpeechSynthesizer — the phone
   // talks, not the server). Tap = speak/stop the latest reply; long-press
@@ -486,16 +346,10 @@ export default function Workspace() {
     web.current?.injectJavaScript(`window.TC && (${code}); true;`);
   }, []);
 
-  // one input path for the terminals and the chat view. Chat input rides the
-  // server's send-keys/paste endpoints — no live terminal connection needed.
-  const sendKey = (k: string) => {
-    if (chatActive) { if (box && project) void termKey(box, project.id, k).catch(() => {}); }
-    else js(`TC.key(${JSON.stringify(k)})`);
-  };
-  const sendPaste = (t: string) => {
-    if (chatActive) { if (box && project) void termPaste(box, project.id, t).catch(() => {}); }
-    else js(`TC.paste(${JSON.stringify(t)})`);
-  };
+  // button input goes through the terminal page (TC.*), which guards it
+  // against tmux copy mode
+  const sendKey = (k: string) => js(`TC.key(${JSON.stringify(k)})`);
+  const sendPaste = (t: string) => js(`TC.paste(${JSON.stringify(t)})`);
 
   const paste = async () => {
     const t = await Clipboard.getStringAsync();
@@ -510,10 +364,10 @@ export default function Workspace() {
     setAttaching(true);
     try {
       const r = await uploadFile(box, name, b64);
-      // chat (or an open dictation box) composes in the app: the path joins
-      // the draft. Terminal view has no draft — put the path straight on
-      // the prompt, where you can see it and keep typing/dictating after it.
-      if (chatActive || dictating) {
+      // an open dictation box composes in the app: the path joins the
+      // draft. Otherwise put it straight on the prompt, where you can see it
+      // and keep typing/dictating after it.
+      if (dictating) {
         setDictText((t) => (t && !t.endsWith(' ') ? `${t} ` : t) + `${r.path} `);
       } else {
         sendPaste(`${r.path} `);
@@ -574,16 +428,9 @@ export default function Workspace() {
       { text: 'Cancel', style: 'cancel' },
     ]);
   };
-  // composer send: clear the box, then paste + ⏎ the text
-  const swallowNewline = useRef(false);
-  const composerSubmit = () => {
-    const t = dictText;
-    setDictText('');
-    if (t.trim()) void sendSubmit(t);
-  };
   // the hub's `claude` wrapper (agent.bashrc) resumes the tab's last chat.
-  // Whatever it asks on the way up (folder trust, resume picker) surfaces
-  // in the prompt card like any other on-screen question.
+  // Whatever it asks on the way up (folder trust, resume picker) shows in
+  // the terminal.
   const startClaude = async () => {
     if (!box || !project) return;
     try {
@@ -592,53 +439,15 @@ export default function Workspace() {
     } catch { /* next poll shows reality */ }
     setTimeout(() => pullNow.current(), 1500);
   };
-  // answer an on-screen prompt from chat — sequential so keys can't reorder,
-  // then a quick re-pull instead of waiting out the poll
-  const promptSend = async (keys: string[]) => {
-    if (!box || !project) return;
-    try {
-      for (const k of keys) await termKey(box, project.id, k);
-    } catch { /* next poll shows reality */ }
-    setTimeout(() => pullNow.current(), 350);
-  };
-  const pickOption = (o: PromptOption) => {
-    if (o.key) { void promptSend([o.key]); return; }
-    const n = o.move ?? 0;
-    void promptSend([
-      ...Array<string>(Math.abs(n)).fill(n < 0 ? 'up' : 'down'), 'enter',
-    ]);
-  };
   // paste + ⏎ — actually submits the message instead of leaving it on the
   // prompt for review; sequential so Enter can't outrun the paste
-  const sendSubmit = async (t: string, toShell = false) => {
-    if (chatActive) {
-      if (!box || !project) return;
-      // claude exited: the transcript still reads like a live chat, but this
-      // would be typed into bash — make that a decision, not an accident
-      if (chatStatus.atShell && !toShell) {
-        Alert.alert("Claude isn't running",
-          'This tab is at the shell prompt — your message would be typed into bash.',
-          [
-            { text: 'Resume Claude first',
-              onPress: () => { setDictText(t); void startClaude(); } },
-            { text: 'Send to shell anyway', style: 'destructive',
-              onPress: () => void sendSubmit(t, true) },
-            { text: 'Cancel', style: 'cancel', onPress: () => setDictText(t) },
-          ]);
-        return;
-      }
-      try {
-        await termPaste(box, project.id, t);
-        await termKey(box, project.id, 'enter');
-      } catch { /* next poll shows reality */ }
-    } else {
-      sendPaste(t);
-      setTimeout(() => sendKey('enter'), 200);
-    }
+  const sendSubmit = (t: string) => {
+    sendPaste(t);
+    setTimeout(() => sendKey('enter'), 200);
   };
 
-  // terminal-mode ⌨ drawer — the key row and edit buttons fold away since
-  // chat mode owns reading/copying/composing now
+  // ⌨ drawer — the key row and paste/copy fold away; the bar keeps the
+  // everyday buttons
   const [keysOpen, setKeysOpen] = useState(false);
   // ↻ hard-reload: bumping the nonce re-keys the WebView, forcing a fresh
   // term.html load + tmux attach — the escape hatch for the occasional
@@ -660,17 +469,6 @@ export default function Workspace() {
   // buffer → scrollback).
   const copyOut = async () => {
     if (!box) return;
-    if (chatActive) {
-      // chat: Copy = Claude's latest response (long-press a bubble for
-      // others). Return here — falling through to the terminal paths let a
-      // stale native selection / tmux buffer overwrite the chat text.
-      const t = [...chatMsgs].reverse().find((m) => m.role === 'assistant')?.text ?? '';
-      if (!t) return;
-      await Clipboard.setStringAsync(t.replace(/\s+$/, ''));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-      return;
-    }
     // (1) what was just selected — a local xterm selection or a tmux copy
     // that arrived over OSC 52 (already on the clipboard; this re-asserts
     // it); (2) a fresh tmux buffer, for a term.html without the OSC 52
@@ -791,8 +589,7 @@ export default function Workspace() {
     }
     if (b.id === boxId) return;
     // render the cached list instantly and jump straight to the remembered
-    // tab — the chat effect keys off projectId, so the transcript fetch
-    // races the project-list refresh instead of waiting behind it
+    // tab instead of waiting behind the project-list refresh
     const cached = projCache.current[b.id];
     const remembered = lastByBox.current[b.id];
     setProjects(cached ?? []);
@@ -838,110 +635,18 @@ export default function Workspace() {
     </Pressable>
   );
 
-  // chat column doubles as a drop target where the native zone exists —
-  // dropping a screenshot anywhere on the conversation uploads it
-  const DropWrap: ElementType = chatActive && TCDropZone ? TCDropZone : View;
-  const dropProps = chatActive && TCDropZone
+  // the terminal column doubles as a native drop target where the zone
+  // exists (Mac/iPad): a dropped file uploads like 📎. term.html handles
+  // drops that land on the page itself.
+  const DropWrap: ElementType = TCDropZone ?? View;
+  const dropProps = TCDropZone
     ? { onDrop: (e: DropEvent) => void handleDrop(e) } : {};
 
-  // composer + session-status strip, hoisted so each layout can place them:
-  // phones peg both directly under the project chips (the screen bottom is a
-  // reach, and the keyboard half-covers it); wide screens keep the
-  // messaging-app bottom bar.
-  const chatStatusEl = chatActive
-    && (chatStatus.permissionMode || chatStatus.contextTokens) ? (
-      /* the TUI footer's session status: permission mode + how much
-         context /clear would free (typing /clear in the composer
-         actually runs it) */
-      <Text style={[s.chatStatus, !wide && s.chatStatusTop]} numberOfLines={1}>
-        {[
-          modeLabel(chatStatus.permissionMode),
-          chatStatus.contextTokens
-            ? `/clear to save ${fmtTokens(chatStatus.contextTokens)} tokens`
-            : '',
-        ].filter(Boolean).join(' · ')}
-      </Text>
-    ) : null;
-  const chatBarEl = chatActive ? (
-    /* the input IS the bar — a messaging-app composer. On phones the
-       keyboard mic dictates straight into it; on hardware keyboards (Mac)
-       ⏎ submits directly. 🖥 flips to terminal, 📎 attaches a screenshot,
-       🔊 speaks the latest reply, 📄 (wide) copies it, Esc interrupts
-       Claude. More old-bar buttons return here only as they prove needed. */
-    <View style={[s.chatBar, !wide && s.chatBarTop]}>
-      {/* while typing, the mode toggle yields its slot to ⌄
-          (collapse keyboard) — you don't flip views mid-message,
-          but you do want your reading space back */}
-      {kbUp ? (
-        <Pressable style={s.cbtn} onPress={() => Keyboard.dismiss()}>
-          <Text style={[s.klabel, { fontWeight: '700' }]}>⌄</Text>
-        </Pressable>
-      ) : (
-        <Pressable style={s.cbtn} onPress={toggleChat}>
-          <Text style={s.klabel}>🖥</Text>
-        </Pressable>
-      )}
-      <Pressable style={s.cbtn} onPress={attach} disabled={attaching}>
-        <Text style={s.klabel}>{attaching ? '⏳' : '📎'}</Text>
-      </Pressable>
-      {/* Aa: cycle chat text size (4 steps, wraps) */}
-      <Pressable style={s.cbtn} onPress={cycleChatSize}>
-        <Text style={s.klabel}>Aa</Text>
-      </Pressable>
-      {/* 🔊 speak the latest reply (tap again stops); long-press
-          arms auto-speak — accent border = on. Yields its slot to
-          the input while typing on phones. */}
-      {(!kbUp || wide) && (
-        <Pressable
-          style={[s.cbtn, autoSpeak && { borderColor: C.accent }]}
-          onPress={speakLatest} onLongPress={toggleAutoSpeak}>
-          <Text style={s.klabel}>{speaking ? '⏹' : '🔊'}</Text>
-        </Pressable>
-      )}
-      <TextInput
-        style={[s.chatInput,
-          { height: Math.min(120, Math.max(44, composerH + 24)) }]}
-        multiline
-        onContentSizeChange={(e) =>
-          setComposerH(e.nativeEvent.contentSize.height)}
-        placeholder={wide ? 'Message — ⏎ sends' : 'Message (🎤 to dictate)'}
-        placeholderTextColor={C.muted}
-        value={dictText}
-        /* wide = hardware keyboard: a bare ⏎ sends instead of adding
-           a newline (the guard swallows the '\n' that follows the
-           keypress; a multiline paste never matches key 'Enter') */
-        onKeyPress={wide ? (e) => {
-          if (e.nativeEvent.key === 'Enter') {
-            swallowNewline.current = true;
-            composerSubmit();
-          }
-        } : undefined}
-        onChangeText={(t) => {
-          if (swallowNewline.current) {
-            swallowNewline.current = false;
-            return;
-          }
-          setDictText(t);
-        }}
-      />
-      {wide && (
-        <Pressable style={s.cbtn} onPress={copyOut}>
-          <Text style={s.klabel}>{copied ? '✓' : '📄'}</Text>
-        </Pressable>
-      )}
-      <Pressable style={s.cbtn} onPress={() => sendKey('esc')}>
-        <Text style={s.klabel}>Esc</Text>
-      </Pressable>
-      <Pressable style={[s.cbtn, s.cSend]} onPress={composerSubmit}>
-        <Text style={{ color: C.bg, fontWeight: '700' }}>⏎</Text>
-      </Pressable>
-    </View>
-  ) : null;
-  // terminal-mode button bar, hoisted for the same reason: phones peg it
-  // under the project chips — sideways-sliding a bar at the very bottom
-  // fights the iOS home-indicator gesture; wide screens keep it at the
-  // bottom, where a mouse doesn't care.
-  const termBarEl = !chatActive ? (
+  // the button bar, hoisted so each layout can place it: phones peg it under
+  // the project chips — sideways-sliding a bar at the very bottom fights the
+  // iOS home-indicator gesture; wide screens keep it at the bottom, where a
+  // mouse doesn't care.
+  const termBarEl = (
     <ScrollView
       horizontal keyboardShouldPersistTaps="always"
       showsHorizontalScrollIndicator={false}
@@ -950,14 +655,7 @@ export default function Workspace() {
       {/* The terminal view stands on its own: swipe scrolls, long-press
           selects (term.html), and the three things a phone can't do
           inside a terminal sit on the bar itself — 🎤 dictation box,
-          📎 attach, ⌄ hide keyboard. Rarer keys fold into ⌨. Tabs with
-          no transcript (Shell, ssh) have no chat to go back to, so
-          💬 stays off there. */}
-      {chatAvail !== false && (
-        <Pressable style={[s.kbtn, s.kwide]} onPress={toggleChat}>
-          <Text style={s.klabel}>💬 Chat</Text>
-        </Pressable>
-      )}
+          📎 attach, ⌄ hide keyboard. Rarer keys fold into ⌨. */}
       {/* 🎤 iOS dictation streams partial phrases and typing those into
           xterm duplicates every fragment — the box captures it cleanly */}
       <Pressable style={s.kbtn}
@@ -1034,18 +732,10 @@ export default function Workspace() {
         </>
       )}
     </ScrollView>
-  ) : null;
-  // TUI-only prompts (permission menus, questions, folder trust) never
-  // reach the transcript — the server parses them off the live pane and
-  // this card shows the question with its options as buttons, plus a key
-  // row for anything a tap can't express (multi-select, tabs between
-  // questions). "Type something" options work too: pick it, then use the
-  // composer. Older servers only send the flag → the old banner.
-  const livePrompt = chatActive ? chatStatus.prompt : null;
-  // The shell banner shows in the terminal view too (tabs with a transcript
-  // only): the prompt is visible there, but ▶ Resume is one tap.
-  const promptBanner = chatStatus.atShell
-    && (chatActive || (chatAvail === true && !chatOn)) ? (
+  );
+  // claude exited and the tab is back at a shell prompt (tabs with a
+  // transcript only): say so, with ▶ Resume one tap away
+  const promptBanner = chatStatus.atShell && chatAvail === true ? (
     <View style={s.shellBanner}>
       <Text style={s.shellBannerText}>
         ⏹ Claude isn't running in this tab — it's at the shell prompt
@@ -1054,51 +744,8 @@ export default function Workspace() {
         <Pressable style={[s.promptKey, s.shellGo]} onPress={() => void startClaude()}>
           <Text style={s.shellGoText}>▶ Resume Claude</Text>
         </Pressable>
-        {chatActive && (
-          <Pressable style={s.promptKey} onPress={toggleChat}>
-            <Text style={s.promptKeyText}>🖥 Terminal</Text>
-          </Pressable>
-        )}
       </View>
     </View>
-  ) : livePrompt ? (
-    <View style={s.promptCard}>
-      <ScrollView style={s.promptTextWrap} nestedScrollEnabled>
-        <Text selectable style={[s.histText, { fontSize: Math.min(chatFs, 14) }]}>
-          {livePrompt.text}
-        </Text>
-      </ScrollView>
-      <View style={s.promptOpts}>
-        {livePrompt.options.map((o, i) => (
-          <Pressable
-            key={i} style={[s.promptOpt, o.cur && s.promptOptCur]}
-            onPress={() => pickOption(o)}
-          >
-            <Text style={s.promptOptText} numberOfLines={2}>
-              {o.key ? `${o.key}. ` : ''}{o.label}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-      <View style={s.promptKeys}>
-        {([['↑', 'up'], ['↓', 'down'], ['←', 'left'], ['→', 'right'],
-          ['⇥', 'tab'], ['␣', 'space'], ['⏎', 'enter'], ['Esc', 'esc'],
-        ] as const).map(([label, key]) => (
-          <Pressable key={key} style={s.promptKey} onPress={() => void promptSend([key])}>
-            <Text style={s.promptKeyText}>{label}</Text>
-          </Pressable>
-        ))}
-        <Pressable style={s.promptKey} onPress={toggleChat}>
-          <Text style={s.promptKeyText}>🖥</Text>
-        </Pressable>
-      </View>
-    </View>
-  ) : chatActive && chatStatus.awaitingInput ? (
-    <Pressable onPress={toggleChat}>
-      <Text style={s.promptBanner} numberOfLines={1}>
-        ⚠ Claude is asking something in the terminal — tap to answer
-      </Text>
-    </Pressable>
   ) : null;
 
   return (
@@ -1183,116 +830,11 @@ export default function Workspace() {
                 </Pressable>
               </ScrollView>
             )}
-            {/* phones: composer (chat) or button bar (terminal) rides just
-                under the tabs — top of screen, where your eyes and thumb
-                already are */}
-            {!wide && chatBarEl}
+            {/* phones: the button bar rides just under the tabs — top of
+                screen, where your eyes and thumb already are */}
             {!wide && promptBanner}
-            {!wide && chatStatusEl}
             {!wide && termBarEl}
-            {box && project && chatActive ? (
-              /* 💬 chat — inverted virtualized list: opens at the newest
-                 message and stays pinned there while output streams; scroll
-                 up freely (position holds), long-press a message to copy it */
-              <FlatList
-                style={s.reader}
-                contentContainerStyle={s.chatInner}
-                inverted
-                /* new messages insert at offset 0 of the inverted list; hold
-                   the reader's place unless they're already at the newest end */
-                maintainVisibleContentPosition={{
-                  minIndexForVisible: 0, autoscrollToTopThreshold: 20,
-                }}
-                data={chatData}
-                keyExtractor={(_m, i) => String(chatMsgs.length - i)}
-                ListEmptyComponent={
-                  <Text style={[s.histText, { color: C.muted, transform: [{ scaleY: -1 }] }]}>
-                    {chatAvail === null ? 'Loading conversation…' : 'No messages yet.'}
-                  </Text>
-                }
-                renderItem={({ item }) => {
-                  const dim = item.role === 'tool' || item.role === 'result'
-                    || item.role === 'system';
-                  // assistant replies: markdown styled like the TUI colors
-                  // it (bold, headings, `code`, bullets, links); bare HTML
-                  // blocks and ```html fences render inline in an embedded
-                  // web view; markdown tables re-pad into aligned columns in
-                  // a horizontal scroller
-                  // "summary" = the progress note the TUI shows between tool
-                  // batches ("… · summary"): assistant styling plus the tag
-                  if (item.role === 'assistant' || item.role === 'summary') {
-                    const tag = (st: Styled): Styled => item.role !== 'summary' ? st : {
-                      text: st.text + ' · summary',
-                      runs: [...st.runs, { s: st.text.length, l: 10, c: C.muted, i: true }],
-                    };
-                    const parts: Array<{ kind: 'text' | 'table' | 'html'; text: string }> = [];
-                    for (const hseg of splitHtml(item.text)) {
-                      if (hseg.html) { parts.push({ kind: 'html', text: hseg.text }); continue; }
-                      for (const tseg of splitMdTables(hseg.text)) {
-                        parts.push({ kind: tseg.table ? 'table' : 'text', text: tseg.text });
-                      }
-                    }
-                    return (
-                      <View style={s.chatMsg}>
-                        {parts.map((p, i) => p.kind === 'html' ? (
-                          <InlineHtml
-                            key={i} html={p.text}
-                            onExpand={() => setHtmlPreview(p.text)}
-                          />
-                        ) : p.kind === 'table' ? (
-                          <ScrollView
-                            key={i} horizontal style={s.tbl}
-                            showsHorizontalScrollIndicator={false}
-                          >
-                            <Text selectable style={[s.histText, { fontSize: chatFs }]}>
-                              {p.text}
-                            </Text>
-                          </ScrollView>
-                        ) : (
-                          <Bubble
-                            key={i} fontSize={chatFs} color={C.text}
-                            st={i === parts.length - 1 ? tag(styled(p.text)) : styled(p.text)}
-                          />
-                        ))}
-                      </View>
-                    );
-                  }
-                  const body = item.role === 'user' ? `❯ ${item.text}`
-                    : item.role === 'tool' ? `● ${item.text}`
-                    : item.role === 'result' ? `  ⎿ ${item.text}`
-                    : `✻ ${item.text}`;
-                  // tool lines: the tool's name in bold, like the TUI's ● rows
-                  const paren = item.role === 'tool' ? body.indexOf('(') : -1;
-                  const st: Styled = {
-                    text: body,
-                    runs: paren > 2 ? [{ s: 2, l: paren - 2, b: true }] : [],
-                  };
-                  const color = item.role === 'user' ? C.accent : dim ? C.muted : C.text;
-                  const fontSize = dim ? chatFs - 1 : chatFs;
-                  // native bubble: a real UITextView — drag-handle/mouse
-                  // range selection and Cmd-C, which RN <Text> can't do
-                  if (selTextAvailable) {
-                    return (
-                      <View style={[s.chatMsg, item.role === 'user' && s.chatUser]}>
-                        <Bubble st={st} fontSize={fontSize} color={color} />
-                      </View>
-                    );
-                  }
-                  return (
-                    <Pressable
-                      style={[s.chatMsg, item.role === 'user' && s.chatUser]}
-                      onLongPress={() => {
-                        void Clipboard.setStringAsync(item.text);
-                        setCopied(true);
-                        setTimeout(() => setCopied(false), 1500);
-                      }}
-                    >
-                      <Bubble st={st} fontSize={fontSize} color={color} />
-                    </Pressable>
-                  );
-                }}
-              />
-            ) : box && project ? (
+            {box && project ? (
               <WebView
                 key={`${box.id}:${project.id}:${webNonce}`}
                 ref={web}
@@ -1328,8 +870,6 @@ export default function Workspace() {
               </View>
             )}
             {wide && promptBanner}
-            {wide && chatStatusEl}
-            {wide && chatBarEl}
             {wide && termBarEl}
           </DropWrap>
         </View>
@@ -1452,36 +992,6 @@ export default function Workspace() {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* 🌐 HTML preview — a reply's HTML rendered in a real browser view.
-          Content is inline (source.html), so it works offline and for old
-          transcripts; external links open in place, ✕ comes back to chat. */}
-      <Modal visible={htmlPreview !== null} animationType="slide"
-        onRequestClose={() => setHtmlPreview(null)}>
-        <View style={[s.htmlWrap, {
-          paddingTop: insets.top, paddingBottom: insets.bottom,
-        }]}>
-          <View style={s.htmlBar}>
-            <Text style={s.htmlTitle}>🌐 HTML preview</Text>
-            <Pressable
-              style={s.htmlClose} hitSlop={12}
-              onPress={() => setHtmlPreview(null)}
-            >
-              <Text style={s.htmlCloseText}>✕ Close</Text>
-            </Pressable>
-          </View>
-          {htmlPreview !== null && (
-            <WebView
-              source={{ html: htmlDoc(htmlPreview) }}
-              style={s.web}
-              injectedJavaScript={HTML_ZOOM}
-              onMessage={() => {}}
-              originWhitelist={['*']}
-              setSupportMultipleWindows={false}
-              allowsLinkPreview={false}
-            />
-          )}
-        </View>
-      </Modal>
     </SafeAreaView>
   );
 }
@@ -1539,65 +1049,9 @@ const s = StyleSheet.create({
   },
   pstripInner: { padding: 5, gap: 5, alignItems: 'center' },
   web: { flex: 1, backgroundColor: '#000' },
-  reader: { flex: 1, backgroundColor: '#000' },
-  chatInner: { padding: 10 },
-  chatMsg: { marginVertical: 3 },
-  tbl: { marginVertical: 4 },
-  inlineHtml: {
-    marginVertical: 4, borderColor: C.border, borderWidth: 1,
-    borderRadius: 8, overflow: 'hidden',
-  },
-  htmlExpand: {
-    paddingHorizontal: 10, paddingVertical: 5,
-    borderTopWidth: 1, borderTopColor: C.border,
-  },
-  htmlChipText: { color: C.accent, fontSize: 12 },
-  htmlWrap: { flex: 1, backgroundColor: C.panel },
-  htmlBar: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-    paddingHorizontal: 12, paddingVertical: 8,
-    borderBottomWidth: 1, borderBottomColor: C.border,
-  },
-  htmlTitle: { color: C.text, fontSize: 14, fontWeight: '600' },
-  htmlClose: {
-    paddingHorizontal: 14, paddingVertical: 6,
-    borderColor: C.border, borderWidth: 1, borderRadius: 8,
-  },
-  htmlCloseText: { color: C.text, fontSize: 15 },
-  chatUser: { marginTop: 10 },
-  chatDim: { color: C.muted, fontSize: 11 },
-  chatStatus: {
-    color: C.muted, fontSize: 11, paddingHorizontal: 14, paddingVertical: 3,
-    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.border,
-  },
-  // top-of-screen variants (phones): borders flip to the underside
-  chatStatusTop: {
-    borderTopWidth: 0,
-    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.border,
-  },
-  chatBarTop: {
-    borderTopWidth: 0, borderBottomWidth: 1, borderBottomColor: C.border,
-  },
   barTop: {
     borderTopWidth: 0, borderBottomWidth: 1, borderBottomColor: C.border,
   },
-  promptBanner: {
-    color: C.amber, fontSize: 12, fontWeight: '600',
-    paddingHorizontal: 14, paddingVertical: 5, backgroundColor: C.panel,
-    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.border,
-  },
-  promptCard: {
-    backgroundColor: C.panel, borderColor: C.amber, borderWidth: 1,
-    borderRadius: 10, margin: 8, padding: 10, gap: 8,
-  },
-  promptTextWrap: { maxHeight: 220 },
-  promptOpts: { gap: 6 },
-  promptOpt: {
-    borderColor: C.border, borderWidth: 1, borderRadius: 8,
-    paddingHorizontal: 12, paddingVertical: 10, backgroundColor: C.bg,
-  },
-  promptOptCur: { borderColor: C.accent },
-  promptOptText: { color: C.text, fontSize: 15 },
   promptKeys: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   promptKey: {
     borderColor: C.border, borderWidth: 1, borderRadius: 8,
@@ -1611,21 +1065,6 @@ const s = StyleSheet.create({
   shellBannerText: { color: C.red, fontSize: 13, fontWeight: '600' },
   shellGo: { backgroundColor: C.accent, borderColor: C.accent },
   shellGoText: { color: C.bg, fontSize: 14, fontWeight: '600' },
-  chatBar: {
-    flexDirection: 'row', alignItems: 'flex-end', gap: 6,
-    padding: 8, backgroundColor: C.panel,
-    borderTopWidth: 1, borderTopColor: C.border,
-  },
-  chatInput: {
-    flex: 1, color: C.text, fontSize: 15, maxHeight: 120,
-    backgroundColor: C.bg, borderRadius: 10, borderWidth: 1,
-    borderColor: C.border, paddingHorizontal: 12, paddingVertical: 11,
-  },
-  cbtn: {
-    paddingHorizontal: 12, paddingVertical: 13, borderRadius: 10,
-    borderWidth: 1, borderColor: C.border,
-  },
-  cSend: { backgroundColor: C.accent, borderColor: C.accent },
   center: { alignItems: 'center', justifyContent: 'center' },
   bar: {
     flexGrow: 0, backgroundColor: C.panel,
@@ -1676,10 +1115,6 @@ const s = StyleSheet.create({
     borderBottomWidth: 1, borderBottomColor: C.border,
   },
   browseName: { color: C.text, fontSize: 15 },
-  histText: {
-    color: C.text, fontSize: 12,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
   kwide: { paddingHorizontal: 14 },
   klabel: { color: C.text, fontSize: 14 },
   sep: { width: 1, height: 24, backgroundColor: C.border, marginHorizontal: 4 },
