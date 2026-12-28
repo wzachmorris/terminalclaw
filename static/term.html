@@ -152,11 +152,12 @@ function connect(){
   ws.onopen = function(){
     tries = 0;
     ws.send(JSON.stringify({ AuthToken: "", columns: term.cols, rows: term.rows }));
+    sizeNote("open");
     notify({ type: "connected" });
   };
   ws.onmessage = function(ev){
     var u = new Uint8Array(ev.data);
-    if (u[0] === 48) term.write(u.subarray(1));                    // '0' OUTPUT
+    if (u[0] === 48) { term.write(u.subarray(1)); sizeWatch(u); }  // '0' OUTPUT
   };
   ws.onclose = function(){
     tries++;
@@ -165,6 +166,95 @@ function connect(){
     term.write("\r\n\x1b[33m[disconnected — reconnecting…]\x1b[0m\r\n");
     timer = setTimeout(connect, Math.min(1200 * tries, 5000));
   };
+}
+// --- size watchdog ----------------------------------------------------------
+// If tmux believes the screen has more rows than xterm really has, everything
+// it addresses below our last row lands ON the last row and each scroll
+// leaves a copy behind: one line smeared up the whole screen (tmux's own
+// copy stays clean, and a reload fixes it). tmux gives itself away — it
+// positions the cursor / sets a scroll region past our last row. When that
+// is still happening well after our last resize, tmux missed one: nudge the
+// size (a changed size is what makes the pty signal tmux, so step off it and
+// back) and leave a record of what led up to it in /tmp/tc-uploads.
+var T0 = Date.now(), sizeLog = [], lastSizeAt = Date.now(), lastHealAt = 0, heals = 0;
+var ROW_RE = /\x1b\[(\d+);(\d+)([Hr])/g, latin1 = window.TextDecoder ? new TextDecoder("latin1") : null;
+function sizeNote(why){
+  lastSizeAt = Date.now();
+  sizeLog.push([Date.now() - T0, why, term.cols, term.rows, ws ? ws.readyState : -1]);
+  if (sizeLog.length > 60) sizeLog.shift();
+}
+function sizeWatch(u){
+  if (!latin1 || u.length > 65536) return;
+  var now = Date.now();
+  if (now - lastSizeAt < 2000 || now - lastHealAt < 10000) return;
+  var m, over = 0, txt = latin1.decode(u);
+  ROW_RE.lastIndex = 0;
+  while ((m = ROW_RE.exec(txt))) {
+    var n = +(m[3] === "H" ? m[1] : m[2]);
+    if (n > term.rows && n < 1000) over = Math.max(over, n);
+  }
+  if (!over) return;
+  lastHealAt = now; heals++;
+  var cols = term.cols, rows = term.rows, rep = {
+    at: new Date().toISOString(), project: PROJECT, xterm: [cols, rows], tmuxRowSeen: over,
+    msSinceLoad: now - T0, msSinceLastSize: now - lastSizeAt, heals: heals,
+    view: [window.innerWidth, window.innerHeight], hidden: document.hidden,
+    ua: navigator.userAgent, sizeLog: sizeLog.slice()
+  };
+  if (ws && ws.readyState === 1) {
+    ws.send("1" + JSON.stringify({ columns: cols, rows: Math.max(2, rows - 1) }));
+    setTimeout(function(){
+      if (ws && ws.readyState === 1) ws.send("1" + JSON.stringify({ columns: term.cols, rows: term.rows }));
+    }, 250);
+  }
+  toast("Screen re-synced");
+  try {
+    fetch("/api/upload", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "tcdbg-size.json", data: btoa(JSON.stringify(rep)) }) }).catch(function(){});
+  } catch (e) {}
+}
+// Second recorder for the same glitch: spot the smear itself (one line of
+// text filling 10+ rows in a row) and upload what xterm holds, once per load,
+// so it can be compared with what tmux holds at that moment.
+var smearSent = false;
+setInterval(function(){
+  if (smearSent || document.hidden) return;
+  var b = term.buffer.active, prev = "", run = 1, best = 0, bestTxt = "", rows = [];
+  for (var i = 0; i < term.rows; i++) {
+    var l = b.getLine(b.viewportY + i), t = l ? l.translateToString(true) : "";
+    rows.push(t);
+    if (t.length > 20 && /[a-z]{3}/i.test(t) && t === prev) { run++; if (run > best) { best = run; bestTxt = t; } }
+    else run = 1;
+    prev = t;
+  }
+  if (best < 10) return;
+  smearSent = true;
+  try {
+    fetch("/api/upload", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "tcdbg-smear.json", data: btoa(unescape(encodeURIComponent(JSON.stringify({
+        at: new Date().toISOString(), project: PROJECT, xterm: [term.cols, term.rows], run: best, line: bestTxt,
+        bufferType: b.type, baseY: b.baseY, viewportY: b.viewportY, msSinceLoad: Date.now() - T0,
+        heals: heals, view: [window.innerWidth, window.innerHeight], el: [document.getElementById("term").clientWidth, document.getElementById("term").clientHeight],
+        ua: navigator.userAgent, sizeLog: sizeLog.slice(), rows: rows
+      })))) }) }).catch(function(){});
+  } catch (e) {}
+}, 3000);
+// xterm.js bug behind the "one line smeared up the whole screen" glitch: a
+// resize that lands before the alternate screen is first used (tmux has not
+// attached yet) does not update that buffer's line capacity. Shrink then, and
+// the alternate screen keeps 2 spare lines; it quietly scrolls into them, and
+// when the view later grows back xterm believes it has the rows but the
+// bottom ones do not exist — everything tmux draws there piles onto the last
+// real row. The app does exactly this: the page starts 2 rows tall, settles
+// 2 shorter within 50 ms, and grows back later. So keep the unused alternate
+// buffer's capacity equal to the row count ourselves.
+function altFix(){
+  try {
+    var a = term._core.buffers.alt;
+    if (a.lines.length === 0 && a.lines.maxLength !== term.rows) a.lines.maxLength = term.rows;
+  } catch (e) {}
 }
 function fitNow(){
   var el = document.getElementById("term");
@@ -211,6 +301,8 @@ term.onBinary(function(d){
   ws.send(u);
 });
 term.onResize(function(){ /* fitNow already reports; direct resizes: */
+  sizeNote("resize");
+  altFix();
   if (ws && ws.readyState === 1) ws.send("1" + JSON.stringify({ columns: term.cols, rows: term.rows }));
 });
 term.onSelectionChange(function(){
