@@ -41,6 +41,9 @@ export type Project = {
   color?: string;
   hidden?: boolean;
   claude_running?: boolean;
+  // epoch seconds its tmux session was last used; null = no session at all;
+  // undefined = older server that doesn't report it
+  last_active?: number | null;
   domains?: string[];
   // the server's built-in 🖥 Shell tab: not in the registry, can't be
   // moved/hidden/deleted, never has a transcript (absent on older servers)

@@ -9,7 +9,7 @@
 // select, links, text size), with the things a phone can't do inside a
 // terminal on the bar above it. The Claude transcript is still polled — not
 // drawn — for 🔊 read-aloud, 📄 Reply and the "Claude isn't running" banner.
-import { ElementType, useCallback, useEffect, useRef, useState } from 'react';
+import { ElementType, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Keyboard, KeyboardAvoidingView, Linking, Modal, Platform, Pressable,
   ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View,
@@ -74,8 +74,32 @@ export default function Workspace() {
 
   const box = boxes.find((b) => b.id === boxId);
   const project = projects.find((p) => p.id === projectId);
-  const visible = projects.filter((p) => !p.hidden);
+  // Tabs tidy themselves: one whose session nobody has used for IDLE_DAYS
+  // (or that has no session at all) folds into the 💤 group; opening it
+  // brings it straight back. Needs a server that reports last_active —
+  // against an older one nothing ever folds.
+  const IDLE_DAYS = 3;
+  const [showIdle, setShowIdle] = useState(false);
+  const [opensV, setOpensV] = useState(0);
+  const opens = useRef<Record<string, Record<string, number>>>({});
+  const nowS = Date.now() / 1000;
+  const isIdle = (p: Project) =>
+    p.last_active !== undefined && !p.builtin && p.id !== projectId &&
+    (p.last_active === null || nowS - p.last_active > IDLE_DAYS * 86400);
+  const shown = projects.filter((p) => !p.hidden && !isIdle(p));
+  const idle = projects.filter((p) => !p.hidden && isIdle(p));
   const hidden = projects.filter((p) => p.hidden);
+  // phones: most-opened tabs first (counted per device), so the ones you
+  // live in are the first few chips; ties keep the box's own order. Wide
+  // screens show the whole list anyway and keep that order.
+  const visible = useMemo(() => {
+    if (wide) return shown;
+    const n = opens.current[boxId ?? ''] ?? {};
+    return shown.map((p, i) => ({ p, i }))
+      .sort((a, b) => (n[b.p.id] ?? 0) - (n[a.p.id] ?? 0) || a.i - b.i)
+      .map((x) => x.p);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projects, projectId, wide, boxId, opensV]);
   // NOTE: no kept-alive webview pool here — tried it for instant tab
   // switching and it backfired: iOS suspends hidden WebViews (wedged app on
   // re-show), and the extra tmux clients from other devices shrank every
@@ -112,11 +136,21 @@ export default function Workspace() {
       if (raw) { try { lastByBox.current = JSON.parse(raw); } catch { /* fresh */ } }
       setPrefsReady(true);
     });
+    void SecureStore.getItemAsync('tc.opens').then((raw) => {
+      if (raw) { try { opens.current = JSON.parse(raw); setOpensV((v) => v + 1); } catch { /* fresh */ } }
+    });
   }, []);
   useEffect(() => {
     if (!boxId || !projectId) return;
     lastByBox.current[boxId] = projectId;
     void SecureStore.setItemAsync('tc.lastProjects', JSON.stringify(lastByBox.current));
+    // count the open for the phone's most-used ordering; halve everything
+    // once a tab reaches 40 so old habits fade
+    const n = (opens.current[boxId] ??= {});
+    n[projectId] = (n[projectId] ?? 0) + 1;
+    if (n[projectId] >= 40) for (const k of Object.keys(n)) n[k] = n[k] / 2;
+    void SecureStore.setItemAsync('tc.opens', JSON.stringify(opens.current));
+    setOpensV((v) => v + 1);
   }, [boxId, projectId]);
 
   useFocusEffect(useCallback(() => {
@@ -609,9 +643,10 @@ export default function Workspace() {
 
   // stretch rows to consume the sidebar: available height / slot count,
   // clamped between a dense minimum and a billboard maximum (both zoomed)
-  const slots = visible.length + (showHidden ? hidden.length : 0);
+  const slots = visible.length + (showHidden ? hidden.length : 0) +
+    (showIdle ? idle.length : 0);
   const availH = sideH - 46 /* zoom bar */ - 12 /* padding */ -
-    (hidden.length ? 30 : 0) /* hidden header */;
+    (hidden.length ? 30 : 0) /* hidden header */ - (idle.length ? 30 : 0);
   const rowH = slots > 0 && availH > 0
     ? Math.max(34 * Z, Math.min(84 * Z, availH / slots - 3))
     : 40 * Z;
@@ -824,6 +859,14 @@ export default function Workspace() {
             >
               <ScrollView contentContainerStyle={{ padding: 6 }}>
                 {visible.map((p) => projectRow(p, false))}
+                {idle.length > 0 && (
+                  <Pressable style={s.hiddenHdr} onPress={() => setShowIdle(!showIdle)}>
+                    <Text style={s.hiddenHdrTxt}>
+                      {showIdle ? '▾' : '▸'} Idle ({idle.length})
+                    </Text>
+                  </Pressable>
+                )}
+                {showIdle && idle.map((p) => projectRow(p, false))}
                 {hidden.length > 0 && (
                   <Pressable style={s.hiddenHdr} onPress={() => setShowHidden(!showHidden)}>
                     <Text style={s.hiddenHdrTxt}>
@@ -853,6 +896,13 @@ export default function Workspace() {
               <ScrollView horizontal showsHorizontalScrollIndicator={false}
                 style={s.pstrip} contentContainerStyle={s.pstripInner}>
                 {visible.map((p) => projectRow(p, true))}
+                {idle.length > 0 && (
+                  <Pressable style={[s.pchip, { borderLeftColor: 'transparent' }]}
+                    onPress={() => setShowIdle(!showIdle)}>
+                    <Text style={s.pname}>💤 {idle.length}</Text>
+                  </Pressable>
+                )}
+                {showIdle && idle.map((p) => projectRow(p, true))}
                 {hidden.length > 0 && (
                   <Pressable style={[s.pchip, { borderLeftColor: 'transparent' }]}
                     onPress={() => setShowHidden(!showHidden)}>

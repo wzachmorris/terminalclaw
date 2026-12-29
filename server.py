@@ -270,6 +270,25 @@ def service_status(units):
     return out
 
 
+def session_activity():
+    """{project id: epoch seconds of the last time someone used its tmux
+    session (hub-<id>)}. A project with no session is simply absent. Clients
+    use it to fold away tabs nobody has touched in days."""
+    out = {}
+    try:
+        res = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_activity}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        for line in res.stdout.splitlines():
+            sess, _, ts = line.partition("\t")
+            if sess.startswith("hub-") and ts.strip().isdigit():
+                out[sess[len("hub-"):]] = int(ts)
+    except Exception:
+        pass
+    return out
+
+
 def claude_sessions():
     """Set of project ids whose tmux session (hub-<id>) is running `claude`.
 
@@ -1774,7 +1793,9 @@ class Handler(BaseHTTPRequestHandler):
             reg = load_registry()
             status = container_status()
             agents = claude_sessions()
+            active = session_activity()
             for p in reg["projects"]:
+                p["last_active"] = active.get(p.get("id"))
                 p["status"] = {c: status.get(c, {"state": "absent", "status": "not found", "ports": ""})
                                for c in p.get("containers", [])}
                 p["svc_status"] = service_status(p.get("services", []))
@@ -1794,6 +1815,7 @@ class Handler(BaseHTTPRequestHandler):
                 reg["projects"].append({
                     **_shell_project(sid), "status": {}, "svc_status": {},
                     "claude_running": sid in agents, "agent_memory": [],
+                    "last_active": active.get(sid),
                 })
             reg["generated"] = True
             return self._send(200, reg)
