@@ -55,6 +55,10 @@ export default function Workspace() {
   const [dictating, setDictating] = useState(false);
   const [dictText, setDictText] = useState('');
   const [kbUp, setKbUp] = useState(false);
+  // phones: the dictation strip docked on the keyboard (see stripEl)
+  const [stripText, setStripText] = useState('');
+  const [stripFocus, setStripFocus] = useState(false);
+  const stripRef = useRef<TextInput>(null);
   useEffect(() => {
     const ios = Platform.OS === 'ios';
     const show = Keyboard.addListener(
@@ -369,6 +373,8 @@ export default function Workspace() {
       // and keep typing/dictating after it.
       if (dictating) {
         setDictText((t) => (t && !t.endsWith(' ') ? `${t} ` : t) + `${r.path} `);
+      } else if (stripFocus) {
+        setStripText((t) => (t && !t.endsWith(' ') ? `${t} ` : t) + `${r.path} `);
       } else {
         sendPaste(`${r.path} `);
       }
@@ -658,10 +664,13 @@ export default function Workspace() {
           📎 attach, ⌄ hide keyboard. Rarer keys fold into ⌨. */}
       {/* 🎤 iOS dictation streams partial phrases and typing those into
           xterm duplicates every fragment — the box captures it cleanly */}
-      <Pressable style={s.kbtn}
-        onPress={() => { setDictText(''); setDictating(true); }}>
-        <Text style={s.klabel}>🎤</Text>
-      </Pressable>
+      {/* phones have the strip on the keyboard instead (stripEl) */}
+      {wide && (
+        <Pressable style={s.kbtn}
+          onPress={() => { setDictText(''); setDictating(true); }}>
+          <Text style={s.klabel}>🎤</Text>
+        </Pressable>
+      )}
       {/* 📎 upload a screenshot/file to the box; its path lands on the
           prompt for Claude to open */}
       <Pressable style={s.kbtn} onPress={attach} disabled={attaching}>
@@ -735,6 +744,33 @@ export default function Workspace() {
   );
   // claude exited and the tab is back at a shell prompt (tabs with a
   // transcript only): say so, with ▶ Resume one tap away
+  // Phones: a text strip that rides on top of the keyboard. The keyboard
+  // types into the terminal as always; tap the strip and it takes the
+  // keyboard, so iOS dictation (which rewrites earlier words as it hears
+  // more — garbage if typed straight into a terminal) revises inside a real
+  // text field. Return sends the text + ⏎ and hands the keyboard back to
+  // the terminal; Return on an empty strip is just ⏎.
+  const stripSubmit = () => {
+    const t = stripText;
+    setStripText('');
+    if (t.trim()) sendSubmit(t); else sendKey('enter');
+    stripRef.current?.blur();
+    js('TC.focus()');
+  };
+  const stripEl = (
+    <View style={s.stripRow}>
+      <TextInput
+        ref={stripRef}
+        style={[s.strip, stripFocus && { borderColor: C.accent }]}
+        multiline submitBehavior="submit" returnKeyType="send"
+        placeholder="🎤 Tap here to dictate…" placeholderTextColor={C.muted}
+        value={stripText} onChangeText={setStripText}
+        onFocus={() => setStripFocus(true)} onBlur={() => setStripFocus(false)}
+        onSubmitEditing={stripSubmit}
+      />
+    </View>
+  );
+
   const promptBanner = chatStatus.atShell && chatAvail === true ? (
     <View style={s.shellBanner}>
       <Text style={s.shellBannerText}>
@@ -869,6 +905,7 @@ export default function Workspace() {
                 </Text>
               </View>
             )}
+            {!wide && box && project && stripEl}
             {wide && promptBanner}
             {wide && termBarEl}
           </DropWrap>
@@ -1079,6 +1116,13 @@ const s = StyleSheet.create({
   dictWrap: {
     flex: 1, backgroundColor: 'rgba(0,0,0,.6)',
     justifyContent: 'center', padding: 22,
+  },
+  stripRow: { paddingHorizontal: 6, paddingVertical: 4, backgroundColor: C.bg },
+  strip: {
+    color: C.text, fontSize: 16, maxHeight: 96, minHeight: 36,
+    paddingHorizontal: 10, paddingTop: 8, paddingBottom: 8,
+    borderRadius: 8, borderWidth: 1, borderColor: C.border,
+    backgroundColor: C.panel,
   },
   dictBox: {
     backgroundColor: C.panel, borderRadius: 12, padding: 16,
