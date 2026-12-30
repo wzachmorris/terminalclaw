@@ -358,6 +358,8 @@ term.attachCustomKeyEventHandler(function(ev){
     var r = (el.querySelector(".xterm-screen") || el).getBoundingClientRect();
     var c = Math.floor((t.clientX - r.left) / (r.width / term.cols)) + 1,
         w = Math.floor((t.clientY - r.top) / (r.height / term.rows)) + 1;
+    // a hidden prompt box (below) shifts the rows above it down by its height
+    if (boxAt >= 0 && w - 1 <= boxAt + BOX_ROWS - 1) w = Math.max(1, w - BOX_ROWS);
     return { c: Math.min(term.cols, Math.max(1, c)), r: Math.min(term.rows, Math.max(1, w)) };
   }
   function mouse(code, p, up){
@@ -508,6 +510,57 @@ document.addEventListener("drop", function(e){
     .then(function(){ toast("Uploaded ✓ path on the prompt"); },
           function(){ toast("Upload failed", 2500); });
 });
+
+// --- phones: hide Claude's empty prompt box ---------------------------------
+// The app's strip above the keyboard is where you write on a phone, so
+// Claude Code's own input box (rule / "❯" / rule) is a second, wrong place to
+// aim at. While that box is EMPTY its three rows are collapsed out of the
+// picture; the footer under it (mode line, hints) and tmux's bar stay where
+// they were, and the rows above slide down into the space. The moment the
+// box holds text — you typed into the terminal, a pasted path is waiting —
+// or Claude swaps it for a question/menu, it is shown again (after a short
+// beat, so a strip message passing through on its way to Enter doesn't make
+// the screen jump). Purely cosmetic: tmux and Claude never know.
+// localStorage tc.hidePrompt = "0" turns it off.
+var BOX_ROWS = 3, boxAt = -1, boxGoneAt = 0, boxRaf = 0, boxTimer = 0;
+var HIDE_PROMPT = !!window.ReactNativeWebView && window.innerWidth < 700;
+try { if (localStorage.getItem("tc.hidePrompt") === "0") HIDE_PROMPT = false; } catch (e) {}
+var RULE_RE = /^\u2500{10,}$/, EMPTY_PROMPT_RE = /^\u276f[\s\u00a0]*$/;
+function findBox(){
+  var b = term.buffer.active;
+  if (b.type !== "alternate") return -1;            // only under tmux
+  for (var i = term.rows - 2; i >= Math.max(1, term.rows - 16); i--) {
+    if (EMPTY_PROMPT_RE.test(lineText(b.viewportY + i)) &&
+        RULE_RE.test(lineText(b.viewportY + i - 1)) &&
+        RULE_RE.test(lineText(b.viewportY + i + 1))) return i - 1;
+  }
+  return -1;
+}
+function paintBox(){
+  var rowsEl = term.element && term.element.querySelector(".xterm-rows");
+  if (!rowsEl) return;
+  var kids = rowsEl.children, i;
+  for (i = 0; i < kids.length; i++) {
+    var hide = boxAt >= 0 && i >= boxAt && i < boxAt + BOX_ROWS;
+    if (hide !== (kids[i].style.display === "none")) kids[i].style.display = hide ? "none" : "";
+  }
+  var sc = term.element.querySelector(".xterm-screen"),
+      h = sc ? sc.getBoundingClientRect().height / Math.max(1, term.rows) : 0;
+  rowsEl.style.transform = boxAt >= 0 ? "translateY(" + (BOX_ROWS * h) + "px)" : "";
+}
+function checkBox(){
+  boxRaf = 0;
+  if (!HIDE_PROMPT) return;
+  var at = findBox(), now = Date.now();
+  if (at >= 0) { boxAt = at; boxGoneAt = 0; }
+  else if (boxAt >= 0) {
+    if (!boxGoneAt) boxGoneAt = now;
+    if (now - boxGoneAt >= 600) { boxAt = -1; boxGoneAt = 0; }
+    else { clearTimeout(boxTimer); boxTimer = setTimeout(checkBox, 620 - (now - boxGoneAt)); }
+  }
+  paintBox();
+}
+term.onRender(function(){ if (HIDE_PROMPT && !boxRaf) boxRaf = requestAnimationFrame(checkBox); });
 
 // belt and braces for the fixed body above: if anything still scrolls the
 // page or pans the visual viewport, snap it straight back
