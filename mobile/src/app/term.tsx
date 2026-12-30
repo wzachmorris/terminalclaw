@@ -928,6 +928,14 @@ export default function Workspace() {
                 style={s.web}
                 originWhitelist={['https://*', 'http://*']}
                 keyboardDisplayRequiresUserAction={false}
+                /* the page never scrolls (term.html turns swipes into tmux
+                   scrolling itself); left on, iOS pans the whole terminal
+                   and tmux's status bar drifts off the bottom edge */
+                scrollEnabled={false}
+                bounces={false}
+                overScrollMode="never"
+                automaticallyAdjustContentInsets={false}
+                contentInsetAdjustmentBehavior="never"
                 hideKeyboardAccessoryView
                 allowsLinkPreview={false}
                 setSupportMultipleWindows={false}

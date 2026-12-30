@@ -22,8 +22,14 @@
 </script>
 <link rel="stylesheet" href="/static/xterm.css">
 <style>
-  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
-  #term{position:absolute;inset:0;padding:3px 0 0 5px}
+  /* The page must never move: iOS will pan a WebView's content (rubber band,
+     keyboard, following the focused field) even with overflow hidden, and
+     the whole terminal slides — tmux's status bar drifts off the bottom
+     edge. A fixed body can't be panned; touches on the terminal are ours
+     (swipe = tmux scroll), never a native pan. */
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;overscroll-behavior:none}
+  body{position:fixed;inset:0;width:100%}
+  #term{position:absolute;inset:0;padding:3px 0 0 5px;touch-action:none}
   #term .xterm{height:100%}
   /* long-press is ours (tmux selection) — no iOS callout / page selection */
   #term{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
@@ -503,6 +509,15 @@ document.addEventListener("drop", function(e){
           function(){ toast("Upload failed", 2500); });
 });
 
+// belt and braces for the fixed body above: if anything still scrolls the
+// page or pans the visual viewport, snap it straight back
+function pinPage(){
+  if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+  var d = document.scrollingElement;
+  if (d && (d.scrollTop || d.scrollLeft)) { d.scrollTop = 0; d.scrollLeft = 0; }
+}
+window.addEventListener("scroll", pinPage, { passive: true });
+if (window.visualViewport) window.visualViewport.addEventListener("scroll", pinPage);
 window.addEventListener("resize", fitNow);
 new ResizeObserver(fitNow).observe(document.getElementById("term"));
 
